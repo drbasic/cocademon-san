@@ -1,6 +1,7 @@
 #include "ble.h"
 #include "ble_ota.h"
 #include <stdatomic.h>
+#include <string.h>
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -19,6 +20,8 @@ static QueueHandle_t point_map;
 static uint8_t max_ring;
 static uint8_t ring_size;
 static atomic_uint point_status;
+static portMUX_TYPE microphone_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t microphone_status[8];
 
 void ble_report_point(uint8_t ring, uint8_t pixel, bool movable)
 {
@@ -33,6 +36,36 @@ static const ble_uuid128_t command_uuid = BLE_UUID128_INIT(
     0x02, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
 static const ble_uuid128_t point_map_uuid = BLE_UUID128_INIT(
     0x03, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+static const ble_uuid128_t microphone_uuid = BLE_UUID128_INIT(
+    0x04, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+
+void ble_report_microphone(uint16_t rms, uint16_t background, uint16_t clap_threshold,
+                           bool calibrating, uint8_t clap_count)
+{
+    portENTER_CRITICAL(&microphone_lock);
+    microphone_status[0] = rms;
+    microphone_status[1] = rms >> 8;
+    microphone_status[2] = background;
+    microphone_status[3] = background >> 8;
+    microphone_status[4] = clap_threshold;
+    microphone_status[5] = clap_threshold >> 8;
+    microphone_status[6] = calibrating;
+    microphone_status[7] = clap_count;
+    portEXIT_CRITICAL(&microphone_lock);
+}
+
+static int read_microphone(uint16_t conn_handle, uint16_t attr_handle,
+                           struct ble_gatt_access_ctxt *access, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+    uint8_t status[sizeof(microphone_status)];
+    portENTER_CRITICAL(&microphone_lock);
+    memcpy(status, microphone_status, sizeof(status));
+    portEXIT_CRITICAL(&microphone_lock);
+    return os_mbuf_append(access->om, status, sizeof(status)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
 
 void ble_report_point_map(const uint8_t points[BLE_POINT_MAP_BYTES])
 {
@@ -75,9 +108,7 @@ static int write_command(uint16_t conn_handle, uint16_t attr_handle,
         }
     } else if (length != 1) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-    } else if (command.code != 'c' && command.code != 'w' && command.code != 'v' && command.code != 'h' && command.code != 'm' &&
-               command.code != 'f' && command.code != 'o' && command.code != 'p' &&
-               command.code != 'x' && command.code != '?') {
+    } else if (command.code == '\0' || strchr("cwvhmfopxbarkegdus?", command.code) == NULL) {
         return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
     }
     return xQueueSend(commands, &command, 0) == pdTRUE ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
@@ -91,6 +122,7 @@ static const struct ble_gatt_svc_def services[] = {
             {.uuid = &command_uuid.u, .access_cb = write_command,
              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE},
             {.uuid = &point_map_uuid.u, .access_cb = read_point_map, .flags = BLE_GATT_CHR_F_READ},
+            {.uuid = &microphone_uuid.u, .access_cb = read_microphone, .flags = BLE_GATT_CHR_F_READ},
             {0},
         },
     },

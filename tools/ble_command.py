@@ -1,5 +1,7 @@
 import argparse
 import asyncio
+import math
+import struct
 from string import hexdigits
 
 from bleak import BleakClient, BleakScanner
@@ -7,6 +9,7 @@ from bleak import BleakClient, BleakScanner
 
 COMMAND_UUID = "be235a81-9a8d-4af3-b38a-6458817f0002"
 POINT_MAP_UUID = "be235a81-9a8d-4af3-b38a-6458817f0003"
+MICROPHONE_UUID = "be235a81-9a8d-4af3-b38a-6458817f0004"
 
 
 async def send(payload: bytes | None, description: str) -> None:
@@ -15,6 +18,16 @@ async def send(payload: bytes | None, description: str) -> None:
         raise SystemExit("Cocademon-BLE не найден")
 
     async with BleakClient(device, timeout=15) as client:
+        if description == "mic":
+            data = await client.read_gatt_char(MICROPHONE_UUID)
+            rms, background, threshold, calibrating, count = struct.unpack("<HHHBB", data)
+
+            def dbfs(level):
+                return f"{20 * math.log10(max(1, level) / 65535):.1f} dBFS"
+
+            print(f"INMP441: {dbfs(rms)}, оценка фона {dbfs(background)}, порог {dbfs(threshold)}")
+            print(f"Замер фона: {'идёт' if calibrating else 'завершён'}. Импульсы: {count} (по модулю 256).")
+            return
         if payload is None:
             points = await client.read_gatt_char(POINT_MAP_UUID)
             if len(points) != 75:
@@ -43,13 +56,23 @@ if __name__ == "__main__":
     commands = parser.add_subparsers(dest="command", required=True)
     for command in ("c", "w", "v", "h", "m", "f", "o", "p", "x", "?"):
         commands.add_parser(command)
+    commands.add_parser("b", help="Показать 10 белых импульсов по 200 мс с нарастающей яркостью до 15%%")
+    commands.add_parser("a", help="Запустить эффект «Аврора»")
+    commands.add_parser("r", help="Запустить эффект «Наклонный обруч»")
+    commands.add_parser("e", help="Запустить эффект «Эхо по стыкам»")
+    commands.add_parser("g", help="Запустить эффект «Гранёная сфера»")
+    commands.add_parser("d", help="Запустить эффект «Два магнитных полюса»")
+    commands.add_parser("u", help="Запустить эффект «Выдох сферы»")
+    commands.add_parser("s", help="Запустить эффект «Падающие искры»")
+    commands.add_parser("k", help="Перезапустить оценку фонового шума")
+    commands.add_parser("mic", help="Прочитать уровень INMP441 и порог хлопка")
     commands.add_parser("points", help="Считать адреса всех точек ручного режима")
     led = commands.add_parser("led", help="Задать цвет одного светодиода")
     led.add_argument("ring", type=int, choices=(1, 2, 3))
     led.add_argument("pixel", type=int, metavar="LED")
     led.add_argument("color", type=rgb, metavar="RRGGBB")
     args = parser.parse_args()
-    if args.command == "points":
+    if args.command in ("points", "mic"):
         payload = None
         description = args.command
     elif args.command == "led":
