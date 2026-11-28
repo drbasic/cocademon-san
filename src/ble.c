@@ -1,0 +1,187 @@
+#include "ble.h"
+#include "ble_ota.h"
+#include <stdatomic.h>
+
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "host/ble_hs.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+#include "ota.h"
+
+static const char *const TAG = "ble";
+static const char DEVICE_NAME[] = "Cocademon-BLE";
+static QueueHandle_t commands;
+static QueueHandle_t point_map;
+static uint8_t max_ring;
+static uint8_t ring_size;
+static atomic_uint point_status;
+
+void ble_report_point(uint8_t ring, uint8_t pixel, bool movable)
+{
+    atomic_store(&point_status, ((unsigned)ring << 16) | ((unsigned)pixel << 8) | movable);
+}
+
+_Static_assert(sizeof(ble_command_t) == 6, "BLE LED command must be six bytes");
+
+static const ble_uuid128_t service_uuid = BLE_UUID128_INIT(
+    0x01, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+static const ble_uuid128_t command_uuid = BLE_UUID128_INIT(
+    0x02, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+static const ble_uuid128_t point_map_uuid = BLE_UUID128_INIT(
+    0x03, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+
+void ble_report_point_map(const uint8_t points[BLE_POINT_MAP_BYTES])
+{
+    xQueueOverwrite(point_map, points);
+}
+
+static int read_point_map(uint16_t conn_handle, uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *access, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+    uint8_t points[BLE_POINT_MAP_BYTES] = {0};
+    xQueuePeek(point_map, points, 0);
+    return os_mbuf_append(access->om, points, sizeof(points)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+static int write_command(uint16_t conn_handle, uint16_t attr_handle,
+                         struct ble_gatt_access_ctxt *access, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+    if (access->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        const unsigned status = atomic_load(&point_status);
+        const uint8_t bytes[] = {status >> 16, status >> 8, status};
+        return os_mbuf_append(access->om, bytes, sizeof(bytes)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    ble_command_t command = {0};
+    uint16_t length;
+    if (ble_hs_mbuf_to_flat(access->om, &command, sizeof(command), &length) != 0) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    if (command.code == 'l') {
+        if (length != sizeof(command)) {
+            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        }
+        if (command.ring == 0 || command.ring > max_ring || command.pixel >= ring_size) {
+            return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        }
+    } else if (length != 1) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    } else if (command.code != 'c' && command.code != 'w' && command.code != 'v' && command.code != 'h' && command.code != 'm' &&
+               command.code != 'f' && command.code != 'o' && command.code != 'p' &&
+               command.code != 'x' && command.code != '?') {
+        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    }
+    return xQueueSend(commands, &command, 0) == pdTRUE ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+static const struct ble_gatt_svc_def services[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &service_uuid.u,
+        .characteristics = (const struct ble_gatt_chr_def[]) {
+            {.uuid = &command_uuid.u, .access_cb = write_command,
+             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE},
+            {.uuid = &point_map_uuid.u, .access_cb = read_point_map, .flags = BLE_GATT_CHR_F_READ},
+            {0},
+        },
+    },
+    {0},
+};
+
+static void advertise(void);
+
+static int gap_event(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    if (event->type == BLE_GAP_EVENT_DISCONNECT) {
+        ble_ota_disconnect(event->disconnect.conn.conn_handle);
+        advertise();
+    } else if (event->type == BLE_GAP_EVENT_CONNECT && event->connect.status != 0) {
+        advertise();
+    }
+    return 0;
+}
+
+static void advertise(void)
+{
+    uint8_t address_type;
+    int result = ble_hs_id_infer_auto(0, &address_type);
+    if (result != 0) {
+        ESP_LOGE(TAG, "Address selection failed: %d", result);
+        return;
+    }
+
+    const struct ble_hs_adv_fields fields = {
+        .flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP,
+        .name = (const uint8_t *)DEVICE_NAME,
+        .name_len = sizeof(DEVICE_NAME) - 1,
+        .name_is_complete = 1,
+    };
+    const struct ble_gap_adv_params params = {
+        .conn_mode = BLE_GAP_CONN_MODE_UND,
+        .disc_mode = BLE_GAP_DISC_MODE_GEN,
+    };
+    result = ble_gap_adv_set_fields(&fields);
+    if (result == 0) {
+        result = ble_gap_adv_start(address_type, NULL, BLE_HS_FOREVER, &params, gap_event, NULL);
+    }
+    if (result != 0) {
+        ESP_LOGE(TAG, "Advertising failed: %d", result);
+        return;
+    }
+    ota_confirm_running();
+
+    uint8_t address[6];
+    result = ble_hs_id_copy_addr(address_type, address, NULL);
+    if (result == 0) {
+        ESP_LOGI(TAG, "Advertising %s as %02X:%02X:%02X:%02X:%02X:%02X", DEVICE_NAME,
+                 address[5], address[4], address[3], address[2], address[1], address[0]);
+    } else {
+        ESP_LOGI(TAG, "Advertising %s", DEVICE_NAME);
+    }
+}
+
+static void host_task(void *argument)
+{
+    (void)argument;
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+esp_err_t ble_start(uint8_t ring_count, uint8_t pixels_per_ring)
+{
+    max_ring = ring_count;
+    ring_size = pixels_per_ring;
+    commands = xQueueCreate(8, sizeof(ble_command_t));
+    point_map = xQueueCreate(1, BLE_POINT_MAP_BYTES);
+    if (commands == NULL || point_map == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t result = nimble_port_init();
+    if (result != ESP_OK) {
+        return result;
+    }
+    ble_svc_gap_init();
+    ble_svc_gatt_init();
+    if (ble_svc_gap_device_name_set(DEVICE_NAME) != 0 ||
+        ble_gatts_count_cfg(services) != 0 || ble_gatts_add_svcs(services) != 0 || ble_ota_register() != 0) {
+        return ESP_FAIL;
+    }
+    ble_hs_cfg.sync_cb = advertise;
+    nimble_port_freertos_init(host_task);
+    return ESP_OK;
+}
+
+bool ble_read_command(ble_command_t *command)
+{
+    return xQueueReceive(commands, command, 0) == pdTRUE;
+}
