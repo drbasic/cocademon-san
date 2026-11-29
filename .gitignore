@@ -3,3 +3,4 @@
 /sdkconfig.esp32-c3-supermini.old
 /src/wifi_credentials.local.h
 /src/ble_ota_key.local.h
+/src/ble_pin.local.h

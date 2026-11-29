@@ -6,10 +6,13 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "host/ble_hs.h"
+#include "host/ble_sm.h"
+#include "nvs.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "services/gap/ble_svc_gap.h"
@@ -18,6 +21,37 @@
 
 static const char *const TAG = "ble";
 static const char DEVICE_NAME[] = "Cocademon-BLE";
+static uint32_t pairing_pin;
+void ble_store_config_init(void);
+
+#if __has_include("ble_pin.local.h")
+#include "ble_pin.local.h"
+_Static_assert(COCADEMON_BLE_PIN >= 0 && COCADEMON_BLE_PIN <= 999999, "BLE PIN must fit six decimal digits");
+#endif
+
+static esp_err_t load_pairing_pin(void)
+{
+#ifdef COCADEMON_BLE_PIN
+    pairing_pin = COCADEMON_BLE_PIN;
+    return ESP_OK;
+#else
+    nvs_handle_t storage;
+    esp_err_t result = nvs_open("ble_pairing", NVS_READWRITE, &storage);
+    if (result != ESP_OK) {
+        return result;
+    }
+    result = nvs_get_u32(storage, "pin", &pairing_pin);
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+        pairing_pin = esp_random() % 1000000;
+        result = nvs_set_u32(storage, "pin", pairing_pin);
+        if (result == ESP_OK) {
+            result = nvs_commit(storage);
+        }
+    }
+    nvs_close(storage);
+    return result;
+#endif
+}
 static QueueHandle_t commands;
 static QueueHandle_t point_map;
 static uint8_t max_ring;
@@ -239,10 +273,11 @@ static const struct ble_gatt_svc_def services[] = {
         .uuid = &service_uuid.u,
         .characteristics = (const struct ble_gatt_chr_def[]) {
             {.uuid = &command_uuid.u, .access_cb = write_command,
-             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE},
+             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_AUTHEN},
             {.uuid = &point_map_uuid.u, .access_cb = read_point_map, .flags = BLE_GATT_CHR_F_READ},
             {.uuid = &microphone_uuid.u, .access_cb = read_microphone, .flags = BLE_GATT_CHR_F_READ},
-            {.uuid = &sensitivity_uuid.u, .access_cb = read_sensitivity, .flags = BLE_GATT_CHR_F_READ},
+            {.uuid = &sensitivity_uuid.u, .access_cb = read_sensitivity,
+             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_AUTHEN},
             {.uuid = &voice_uuid.u, .access_cb = read_voice, .flags = BLE_GATT_CHR_F_READ},
             {0},
         },
@@ -275,7 +310,8 @@ static int access_effect_tuning(uint16_t conn_handle, uint16_t attr_handle,
 #define TUNING_CHARACTERISTIC(effect, octet) \
     {.uuid = &((const ble_uuid128_t) BLE_UUID128_INIT( \
         octet, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe)).u, \
-     .access_cb = access_effect_tuning, .arg = #effect, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE}
+     .access_cb = access_effect_tuning, .arg = #effect, \
+     .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_AUTHEN}
 
 // Register after OTA so existing Bluetooth clients can keep their characteristic handles.
 static const struct ble_gatt_svc_def effect_config_service[] = {
@@ -284,7 +320,7 @@ static const struct ble_gatt_svc_def effect_config_service[] = {
         .uuid = &effect_config_service_uuid.u,
         .characteristics = (const struct ble_gatt_chr_def[]) {
             {.uuid = &effect_config_uuid.u, .access_cb = access_effect_config,
-             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE},
+             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_AUTHEN},
             TUNING_CHARACTERISTIC(a, 0x10),
             TUNING_CHARACTERISTIC(r, 0x11),
             TUNING_CHARACTERISTIC(o, 0x12),
@@ -338,6 +374,12 @@ static void advertise(void)
     const struct ble_hs_adv_fields fields = {
         .flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP,
         .name = (const uint8_t *)DEVICE_NAME,
+    if (event->type == BLE_GAP_EVENT_PASSKEY_ACTION &&
+        event->passkey.params.action == BLE_SM_IOACT_DISP) {
+        struct ble_sm_io io = {.action = BLE_SM_IOACT_DISP, .passkey = pairing_pin};
+        ESP_LOGI(TAG, "BLE pairing PIN: %06lu", (unsigned long)pairing_pin);
+        return ble_sm_inject_io(event->passkey.conn_handle, &io);
+    }
         .name_len = sizeof(DEVICE_NAME) - 1,
         .name_is_complete = 1,
     };
@@ -381,7 +423,11 @@ esp_err_t ble_start(uint8_t ring_count, uint8_t pixels_per_ring)
     if (commands == NULL || point_map == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    esp_err_t result = nimble_port_init();
+    esp_err_t result = load_pairing_pin();
+    if (result != ESP_OK) {
+        return result;
+    }
+    result = nimble_port_init();
     if (result != ESP_OK) {
         return result;
     }
@@ -401,3 +447,11 @@ bool ble_read_command(ble_command_t *command)
 {
     return xQueueReceive(commands, command, 0) == pdTRUE;
 }
+    ble_hs_cfg.sm_io_cap = BLE_HS_IO_DISPLAY_ONLY;
+    ble_hs_cfg.sm_mitm = 1;
+    ble_hs_cfg.sm_sc = 1;
+    ble_hs_cfg.sm_bonding = 1;
+    ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+    ble_store_config_init();
