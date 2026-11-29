@@ -1,6 +1,7 @@
 #include "ble.h"
 #include "ble_ota.h"
 #include "effect_config.h"
+#include "effect_tuning.h"
 #include <stdatomic.h>
 #include <string.h>
 
@@ -205,6 +206,33 @@ static const struct ble_gatt_svc_def services[] = {
     {0},
 };
 
+static int access_effect_tuning(uint16_t conn_handle, uint16_t attr_handle,
+                                struct ble_gatt_access_ctxt *access, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    const char effect = *(const char *)arg;
+    uint8_t data[EFFECT_TUNING_BYTES];
+    if (access->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        effect_tuning_read(effect, data);
+        return os_mbuf_append(access->om, data, sizeof(data)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    uint16_t length;
+    if (ble_hs_mbuf_to_flat(access->om, data, sizeof(data), &length) != 0 || length != sizeof(data)) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    const esp_err_t result = effect_tuning_write(effect, data, length);
+    if (result == ESP_ERR_INVALID_ARG) {
+        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    }
+    return result == ESP_OK ? 0 : BLE_ATT_ERR_UNLIKELY;
+}
+
+#define TUNING_CHARACTERISTIC(effect, octet) \
+    {.uuid = &((const ble_uuid128_t) BLE_UUID128_INIT( \
+        octet, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe)).u, \
+     .access_cb = access_effect_tuning, .arg = #effect, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE}
+
 // Register after OTA so existing Bluetooth clients can keep their characteristic handles.
 static const struct ble_gatt_svc_def effect_config_service[] = {
     {
@@ -213,11 +241,28 @@ static const struct ble_gatt_svc_def effect_config_service[] = {
         .characteristics = (const struct ble_gatt_chr_def[]) {
             {.uuid = &effect_config_uuid.u, .access_cb = access_effect_config,
              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE},
+            TUNING_CHARACTERISTIC(a, 0x10),
+            TUNING_CHARACTERISTIC(r, 0x11),
+            TUNING_CHARACTERISTIC(o, 0x12),
+            TUNING_CHARACTERISTIC(f, 0x13),
+            TUNING_CHARACTERISTIC(e, 0x14),
+            TUNING_CHARACTERISTIC(g, 0x15),
+            TUNING_CHARACTERISTIC(d, 0x16),
+            TUNING_CHARACTERISTIC(u, 0x17),
+            TUNING_CHARACTERISTIC(s, 0x18),
+            TUNING_CHARACTERISTIC(t, 0x19),
+            TUNING_CHARACTERISTIC(z, 0x1a),
+            TUNING_CHARACTERISTIC(n, 0x1b),
+            TUNING_CHARACTERISTIC(j, 0x1c),
+            TUNING_CHARACTERISTIC(i, 0x1d),
+            TUNING_CHARACTERISTIC(y, 0x1e),
             {0},
         },
     },
     {0},
 };
+
+#undef TUNING_CHARACTERISTIC
 
 static void advertise(void);
 

@@ -3,12 +3,11 @@
 #include <math.h>
 #include <stdbool.h>
 
+#include "effect_tuning.h"
 #include "orbit_effect.h"
 #include "ring_angles.h"
 
 #define TURN 6.28318530718f
-#define MIN_RING_TILT (TURN * 25.0f / 360.0f)
-#define MAX_RING_TILT (TURN * 70.0f / 360.0f)
 
 static spatial_point_t coordinates[3][200];
 static bool coordinates_ready;
@@ -60,23 +59,25 @@ void aurora_reset(aurora_effect_t *effect)
 void aurora_accent(aurora_effect_t *effect, uint8_t strength)
 {
     const unsigned slot = effect->next_pulse;
-    effect->pulses[slot].position = -1.18f;
+    effect->pulses[slot].position = -0.87f - TUNING(AURORA_PULSE_WIDTH);
     // The acoustic peak detector reports accents in the range 16–64.
-    effect->pulses[slot].strength = 0.65f + 0.35f * fminf(1.0f, strength / 64.0f);
+    effect->pulses[slot].strength = fminf(1.0f,
+        TUNING(AURORA_ACCENT_BASE) + TUNING(AURORA_ACCENT_GAIN) * strength / 64.0f);
     effect->next_pulse = (slot + 1) % AURORA_PULSES;
 }
 
 void aurora_tick(aurora_effect_t *effect, uint8_t sound)
 {
     const float target = sound / 255.0f;
-    effect->sound += (target - effect->sound) * (target > effect->sound ? 0.38f : 0.10f);
-    effect->phase += 0.011f + 0.105f * effect->sound;
+    effect->sound += (target - effect->sound) *
+                     (target > effect->sound ? TUNING(AURORA_ATTACK) : TUNING(AURORA_RELEASE));
+    effect->phase += TUNING(AURORA_IDLE_STEP) + TUNING(AURORA_SOUND_STEP) * effect->sound;
     if (effect->phase >= TURN) {
         effect->phase -= TURN;
     }
     for (unsigned slot = 0; slot < AURORA_PULSES; ++slot) {
-        effect->pulses[slot].position += 0.14f;
-        if (effect->pulses[slot].position > 1.35f) {
+        effect->pulses[slot].position += TUNING(AURORA_PULSE_SPEED);
+        if (effect->pulses[slot].position > 1.04f + TUNING(AURORA_PULSE_WIDTH)) {
             effect->pulses[slot].strength = 0.0f;
         }
     }
@@ -92,18 +93,19 @@ void aurora_render(const aurora_effect_t *effect, unsigned ring, ws2815_pixel_t 
 {
     const float dx = cosf(effect->phase);
     const float dy = sinf(effect->phase);
-    const float width = 0.36f + 0.18f * effect->sound;
-    const float ambient = 0.24f + 0.76f * effect->sound;
-    const float white_peak = 110.0f;
+    const float width = TUNING(AURORA_BAND_WIDTH) + TUNING(AURORA_SOUND_WIDTH) * effect->sound;
+    const float quiet_glow = TUNING(AURORA_IDLE_GLOW);
+    const float ambient = quiet_glow + (1.0f - quiet_glow) * effect->sound;
+    const float white_peak = TUNING(AURORA_WHITE_PEAK);
     for (unsigned i = 0; i < count; ++i) {
         const spatial_point_t point = coordinates[ring][i];
         const float along = dx * point.x + dy * point.y;
         const float green = band(0.78f * along + 0.55f * point.z - 0.26f, width);
-        const float violet = band(0.62f * along - 0.62f * point.z + 0.28f, width + 0.10f);
+        const float violet = band(0.62f * along - 0.62f * point.z + 0.28f, width + TUNING(AURORA_VIOLET_WIDTH));
         const float wave_axis = 0.45f * point.x - 0.35f * point.y + 0.82f * point.z;
         float accent = 0.0f;
         for (unsigned slot = 0; slot < AURORA_PULSES; ++slot) {
-            const float front = band(wave_axis - effect->pulses[slot].position, 0.31f);
+            const float front = band(wave_axis - effect->pulses[slot].position, TUNING(AURORA_PULSE_WIDTH));
             accent = fmaxf(accent, effect->pulses[slot].strength * front);
         }
         // The installed RGB channel order swaps red and green.
@@ -117,25 +119,31 @@ void aurora_render(const aurora_effect_t *effect, unsigned ring, ws2815_pixel_t 
 
 void tilted_ring_reset(tilted_ring_effect_t *effect)
 {
-    *effect = (tilted_ring_effect_t){.phase = 0.45f, .tilt = MIN_RING_TILT};
+    *effect = (tilted_ring_effect_t){.phase = 0.45f, .tilt = TUNING(RING_QUIET_TILT) * (TURN / 360.0f)};
     init_coordinates();
 }
 
 void tilted_ring_accent(tilted_ring_effect_t *effect, uint8_t strength)
 {
-    const float impulse = 0.43f + 0.30f * fminf(1.0f, strength / 64.0f);
+    const float impulse = TUNING(RING_BOOST_BASE) + TUNING(RING_BOOST_GAIN) * strength / 64.0f;
     effect->boost = fminf(1.0f, effect->boost + impulse);
 }
 
 void tilted_ring_tick(tilted_ring_effect_t *effect, uint8_t sound)
 {
-    effect->phase += 0.049f + 0.25f * effect->boost;
+    const float target = sound / 255.0f;
+    effect->sound += (target - effect->sound) *
+                     (target > effect->sound ? TUNING(RING_ATTACK) : TUNING(RING_RELEASE));
+    effect->phase += TUNING(RING_IDLE_STEP) + TUNING(RING_SOUND_STEP) * effect->sound +
+                     TUNING(RING_BOOST_STEP) * effect->boost;
     if (effect->phase >= TURN) {
         effect->phase -= TURN;
     }
-    effect->boost *= 0.94f;
-    const float desired_tilt = MIN_RING_TILT + (MAX_RING_TILT - MIN_RING_TILT) * (sound / 255.0f);
-    effect->tilt += (desired_tilt - effect->tilt) * 0.065f;
+    effect->boost *= TUNING(RING_BOOST_HOLD);
+    const float tilt_drive = fmaxf(effect->sound, TUNING(RING_CLAP_TILT) * effect->boost);
+    const float quiet_tilt = TUNING(RING_QUIET_TILT);
+    const float desired_tilt = (quiet_tilt + (TUNING(RING_SOUND_TILT) - quiet_tilt) * tilt_drive) * (TURN / 360.0f);
+    effect->tilt += (desired_tilt - effect->tilt) * TUNING(RING_TILT_RESPONSE);
 }
 
 void tilted_ring_render(const tilted_ring_effect_t *effect, unsigned ring,
@@ -148,16 +156,20 @@ void tilted_ring_render(const tilted_ring_effect_t *effect, unsigned ring,
     const float lag = 0.13f + 0.20f * effect->boost;
     const float trail_x = horizontal * cosf(effect->phase - lag);
     const float trail_y = horizontal * sinf(effect->phase - lag);
+    const float quiet_glow = TUNING(RING_IDLE_GLOW);
+    const float ambient = quiet_glow + (1.0f - quiet_glow) * fmaxf(effect->sound, effect->boost);
+    const float flash_peak = TUNING(RING_FLASH_PEAK) * effect->boost * effect->boost;
     for (unsigned i = 0; i < count; ++i) {
         const spatial_point_t point = coordinates[ring][i];
-        const float line = band(x * point.x + y * point.y + z * point.z, 0.135f);
+        const float line = band(x * point.x + y * point.y + z * point.z, TUNING(RING_WIDTH));
         const float trail = (1.0f - line) *
-            band(trail_x * point.x + trail_y * point.y + z * point.z, 0.177f);
+            band(trail_x * point.x + trail_y * point.y + z * point.z, TUNING(RING_TRAIL_WIDTH));
         const float sheen = 0.5f + 0.5f * point.z;
+        const float flash = flash_peak * line;
         pixels[i] = (ws2815_pixel_t){
-            .red = (uint8_t)(1.0f + (48.0f + 28.0f * sheen) * line + 5.0f * trail),
-            .green = (uint8_t)(1.0f + (18.0f + 20.0f * effect->boost) * line + 23.0f * trail),
-            .blue = (uint8_t)(3.0f + 97.0f * line + 31.0f * trail),
+            .red = (uint8_t)(1.0f + ambient * ((48.0f + 28.0f * sheen) * line + 5.0f * trail) + flash),
+            .green = (uint8_t)(1.0f + ambient * (18.0f * line + 23.0f * trail) + flash),
+            .blue = (uint8_t)(3.0f + ambient * (97.0f * line + 31.0f * trail) + flash),
         };
     }
 }

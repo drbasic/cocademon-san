@@ -31,6 +31,7 @@ typedef struct {
     float phase;
     float boost;
     float tilt;
+    float sound;
 } tilted_ring_effect_t;
 
 void tilted_ring_reset(tilted_ring_effect_t *effect);

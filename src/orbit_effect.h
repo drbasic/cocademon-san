@@ -29,5 +29,5 @@ extern const orbit_junction_t ORBIT_JUNCTIONS[ORBIT_CROSSINGS];
 
 void orbit_reset(orbit_effect_t *effect);
 void orbit_accent(orbit_effect_t *effect, uint8_t brightness);
-void orbit_tick(orbit_effect_t *effect, uint8_t sound);
+void orbit_tick(orbit_effect_t *effect, uint8_t sound, unsigned idle_speed, unsigned sound_speed);
 orbit_light_t orbit_sample(const orbit_effect_t *effect, unsigned ring, uint16_t angle);

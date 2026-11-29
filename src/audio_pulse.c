@@ -93,11 +93,12 @@ audio_pulse_event_t audio_pulse_update(audio_pulse_detector_t *detector, float r
             detector->peak_until = 0;
             const float excess = fminf(1.0f, (detector->peak / detector->peak_threshold - 1.0f) / 3.0f);
             const float onset_ratio = 1.25f + 0.40f * fminf(1.0f, 1.9f / sensitivity);
-            const bool clap = detector->peak >= detector->peak_clap_threshold &&
-                              detector->peak >= detector->onset_reference * onset_ratio;
+            const bool sharp_onset = detector->peak >= detector->onset_reference * onset_ratio;
             return (audio_pulse_event_t){
                 .brightness = (uint8_t)(MIN_BRIGHTNESS + (MAX_BRIGHTNESS - MIN_BRIGHTNESS) * excess),
-                .clap = clap,
+                .clap = sharp_onset && detector->peak >= detector->peak_clap_threshold,
+                .transient = sharp_onset && detector->peak >= detector->peak_threshold * 1.12f &&
+                             detector->peak >= detector->background_upper * 1.18f,
             };
         }
     }

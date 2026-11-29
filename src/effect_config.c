@@ -7,7 +7,7 @@
 #include "nvs.h"
 #include "ota.h"
 
-enum { CONFIG_VERSION = 1, DEFAULT_PERCENT = 100 };
+enum { CONFIG_VERSION = 1, DEFAULT_PERCENT = 100, ORBITS_IDLE_PERCENT = 10, FIRE_IDLE_BRIGHTNESS = 35 };
 
 _Static_assert(sizeof(effect_config_t) == 8, "Config version 1 has eight byte fields");
 
@@ -18,10 +18,11 @@ static portMUX_TYPE config_lock = portMUX_INITIALIZER_UNLOCKED;
 static effect_config_t active[EFFECT_CONFIG_COUNT];
 static unsigned revision;
 
-static bool valid(const effect_config_t *config)
+static bool valid(char effect, const effect_config_t *config)
 {
+    const unsigned idle_minimum = effect == 'o' ? 5 : 25;
     return config->idle_brightness <= 200 && config->sound_brightness <= 200 &&
-           config->idle_speed >= 25 && config->idle_speed <= 200 &&
+           config->idle_speed >= idle_minimum && config->idle_speed <= 200 &&
            config->sound_speed >= 25 && config->sound_speed <= 200 && config->accent <= 200 &&
            config->red <= 200 && config->green <= 200 && config->blue <= 200;
 }
@@ -34,7 +35,7 @@ static bool decode(const uint8_t data[EFFECT_CONFIG_BYTES], effect_config_t *con
     for (unsigned i = 0; i < EFFECT_CONFIG_COUNT; ++i) {
         const uint8_t *record = data + 1 + i * (1 + sizeof(effect_config_t));
         memcpy(&configs[i], record + 1, sizeof(configs[i]));
-        if (record[0] != COMMANDS[i] || !valid(&configs[i])) {
+        if (record[0] != COMMANDS[i] || !valid(COMMANDS[i], &configs[i])) {
             return false;
         }
     }
@@ -54,6 +55,8 @@ static void encode(const effect_config_t *configs, uint8_t data[EFFECT_CONFIG_BY
 void effect_config_load(void)
 {
     memset(active, DEFAULT_PERCENT, sizeof(active));
+    active[strchr(COMMANDS, 'o') - COMMANDS].idle_speed = ORBITS_IDLE_PERCENT;
+    active[strchr(COMMANDS, 'f') - COMMANDS].idle_brightness = FIRE_IDLE_BRIGHTNESS;
     nvs_handle_t handle;
     esp_err_t result = nvs_open(NAMESPACE, NVS_READONLY, &handle);
     if (result == ESP_OK) {
@@ -124,7 +127,7 @@ esp_err_t effect_config_write(const uint8_t *data, size_t size)
                 fields[field] = data[3 + field];
             }
         }
-        if (!valid(&configs[command - COMMANDS])) {
+        if (!valid(*command, &configs[command - COMMANDS])) {
             ota_release();
             return ESP_ERR_INVALID_ARG;
         }
