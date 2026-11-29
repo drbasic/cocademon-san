@@ -18,23 +18,19 @@
 #include "effect_tuning.h"
 #include "fire_effect.h"
 #include "graph_effect.h"
+#include "led_output.h"
 #include "orbit_effect.h"
 #include "ota.h"
 #include "ring_angles.h"
 #include "ring_heights.h"
 #include "spatial_effect.h"
-#include "ws2815.h"
 
 enum {
-    STRIP_COUNT = 3,
-    STRIP_PIXELS = 200,
+    STRIP_COUNT = LED_STRIP_COUNT,
+    STRIP_PIXELS = LED_STRIP_PIXELS,
     TOTAL_PIXELS = STRIP_COUNT * STRIP_PIXELS,
-    EFFECT_CURRENT_BUDGET_UA = 2500000, // 30 W at 12 V
-    PIXEL_IDLE_CURRENT_UA = 2100,
-    PIXEL_ACTIVE_CURRENT_UA = 15000,
-    EFFECT_PWM_BUDGET = (EFFECT_CURRENT_BUDGET_UA - (TOTAL_PIXELS + 1) * PIXEL_IDLE_CURRENT_UA)
-                        * 255 / PIXEL_ACTIVE_CURRENT_UA,
     WAVE_STEP_US = 50000,
+    OTA_PROGRESS_POLL_MS = 60,
     WHITE_PULSE_US = 200000,
     WHITE_TEST_PAUSE_US = 1000000,
     WHITE_TEST_STEPS = 10,
@@ -90,6 +86,7 @@ typedef enum {
     DISPLAY_PENDULUM,
     DISPLAY_EQUATOR,
     DISPLAY_SPECTRAL_RINGS,
+    DISPLAY_PLANE_SWEEP,
 } display_mode_t;
 
 typedef struct {
@@ -99,24 +96,20 @@ typedef struct {
     int64_t changed_at;
 } button_t;
 
-typedef struct {
-    unsigned red;
-    unsigned green;
-    unsigned blue;
-} effect_output_t;
+static led_frame_t *render_frame;
 
 static const char *const TAG = "cocademon";
 static const char COMMAND_HELP[] =
     "Effects: a = aurora, r = tilted ring, o = orbits, f = fire, e = echo, g = faces, "
     "d = poles, u = breath, s = sparks, t = weave, z = spotlight, n = constellations, "
-    "j = spectrum, i = imprint, y = pendulum, q = equator, S = spectral rings. "
+    "j = spectrum, i = imprint, y = pendulum, q = equator, S = spectral rings, H = sphere slice. "
     "Controls: c = calibration, w = running pixel, v = manual pixel, h = height sweep, "
     "m = sound sweep, p = pause, b = power test, k = clap background, + and - = mic sensitivity, x = stop, ? = help";
 static const display_mode_t EFFECTS[] = {
     DISPLAY_AURORA, DISPLAY_TILTED_RING, DISPLAY_ORBITS, DISPLAY_FIRE,
     DISPLAY_ECHO, DISPLAY_FACES, DISPLAY_POLES, DISPLAY_BREATH, DISPLAY_SPARKS,
     DISPLAY_WEAVE, DISPLAY_SPOTLIGHT, DISPLAY_CONSTELLATIONS, DISPLAY_COMPASS, DISPLAY_IMPRINT, DISPLAY_PENDULUM,
-    DISPLAY_EQUATOR, DISPLAY_SPECTRAL_RINGS,
+    DISPLAY_EQUATOR, DISPLAY_SPECTRAL_RINGS, DISPLAY_PLANE_SWEEP,
 };
 static const char EFFECT_COMMANDS[] = EFFECT_CONFIG_COMMANDS;
 enum { EFFECT_COUNT = sizeof(EFFECTS) / sizeof(EFFECTS[0]) };
@@ -133,6 +126,11 @@ static button_t buttons[] = {
     {.pin = GPIO_NUM_3},
     {.pin = GPIO_NUM_4},
 };
+
+static void show_strip(unsigned ring, const ws2815_pixel_t pixels[STRIP_PIXELS])
+{
+    ESP_ERROR_CHECK(led_output_show_strip(ring, pixels));
+}
 
 static void init_buttons(void)
 {
@@ -171,7 +169,7 @@ static void show_wave(unsigned position, const bool enabled[STRIP_COUNT])
         const unsigned strip = (active_strip + offset) % STRIP_COUNT;
         pixels[active_pixel] = strip == active_strip && enabled[strip]
                                   ? WAVE_COLORS[strip] : (ws2815_pixel_t){0};
-        ESP_ERROR_CHECK(ws2815_show(STRIP_PINS[strip], pixels, STRIP_PIXELS));
+        show_strip(strip, pixels);
     }
     pixels[active_pixel] = (ws2815_pixel_t){0};
 }
@@ -204,7 +202,7 @@ static void show_height_band(int height, uint8_t brightness, const bool enabled[
             const bool in_band = offset >= -BAND_HALF_WIDTH && offset <= BAND_HALF_WIDTH;
             pixels[pixel] = enabled[ring] && in_band ? color : (ws2815_pixel_t){0};
         }
-        ESP_ERROR_CHECK(ws2815_show(STRIP_PINS[ring], pixels, STRIP_PIXELS));
+        show_strip(ring, pixels);
     }
 }
 
@@ -235,36 +233,16 @@ static ws2815_pixel_t fire_color(uint8_t heat)
     };
 }
 
-static unsigned effect_ring_load(const ws2815_pixel_t pixels[STRIP_PIXELS], unsigned ring)
-{
-    unsigned load = 0;
-    for (unsigned i = 0; i < STRIP_PIXELS; ++i) {
-        load += pixels[i].red + pixels[i].green + pixels[i].blue;
-    }
-    // This address drives two physical LEDs on the assembled horizontal ring.
-    if (ring == 2) {
-        const ws2815_pixel_t paired = pixels[97];
-        load += paired.red + paired.green + paired.blue;
-    }
-    return load;
-}
-
 static unsigned blend_percent(unsigned idle, unsigned sound, uint8_t level)
 {
     return (idle * (255 - level) + sound * level + 127) / 255;
 }
 
-static effect_output_t effect_output(const effect_config_t *config, uint8_t level)
+static led_gains_t effect_output(const effect_config_t *config, uint8_t level)
 {
     const unsigned brightness = blend_percent(config->idle_brightness, config->sound_brightness, level);
     // The installed rings exchange red and green with the driver's current channel order.
-    return (effect_output_t){brightness * config->green, brightness * config->red, brightness * config->blue};
-}
-
-static uint8_t scale_channel(uint8_t channel, unsigned gain)
-{
-    const unsigned value = (channel * gain + 5000) / 10000;
-    return value > UINT8_MAX ? UINT8_MAX : value;
+    return (led_gains_t){brightness * config->green, brightness * config->red, brightness * config->blue};
 }
 
 static uint8_t effect_accent_strength(uint8_t strength, const effect_config_t *config)
@@ -275,6 +253,9 @@ static uint8_t effect_accent_strength(uint8_t strength, const effect_config_t *c
 
 static uint8_t effect_sound_level(display_mode_t mode, const audio_features_t *audio)
 {
+    if (mode == DISPLAY_PLANE_SWEEP) {
+        return 0;
+    }
     if (mode == DISPLAY_AURORA) {
         return audio->sustained_voice;
     }
@@ -289,58 +270,15 @@ static uint8_t effect_sound_level(display_mode_t mode, const audio_features_t *a
     return mode == DISPLAY_BREATH ? audio->voice : audio->level;
 }
 
-static void show_effect_frame(ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS], const effect_output_t *output)
+static void show_joined_effect_frame(bool smooth_rays, led_gains_t output)
 {
-    static unsigned previous_load[STRIP_COUNT];
-    if (output->red != 10000 || output->green != 10000 || output->blue != 10000) {
-        for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
-            for (unsigned i = 0; i < STRIP_PIXELS; ++i) {
-                ws2815_pixel_t *pixel = &pixels[ring][i];
-                pixel->red = scale_channel(pixel->red, output->red);
-                pixel->green = scale_channel(pixel->green, output->green);
-                pixel->blue = scale_channel(pixel->blue, output->blue);
-            }
-        }
-    }
-    unsigned load[STRIP_COUNT];
-    unsigned total = 0;
-    for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
-        load[ring] = effect_ring_load(pixels[ring], ring);
-        total += load[ring];
-    }
-    // Sum the channel PWM duties as an upper estimate of active time.
-    if (total > EFFECT_PWM_BUDGET) {
-        for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
-            for (unsigned i = 0; i < STRIP_PIXELS; ++i) {
-                ws2815_pixel_t *pixel = &pixels[ring][i];
-                pixel->red = pixel->red * EFFECT_PWM_BUDGET / total;
-                pixel->green = pixel->green * EFFECT_PWM_BUDGET / total;
-                pixel->blue = pixel->blue * EFFECT_PWM_BUDGET / total;
-            }
-            load[ring] = effect_ring_load(pixels[ring], ring);
-        }
-    }
-    // Lower the load on the dimming rings before updating the brightening rings.
-    for (unsigned pass = 0; pass < 2; ++pass) {
-        for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
-            if ((load[ring] > previous_load[ring]) == (pass == 1)) {
-                ESP_ERROR_CHECK(ws2815_show(STRIP_PINS[ring], pixels[ring], STRIP_PIXELS));
-            }
-        }
-    }
-    memcpy(previous_load, load, sizeof(load));
+    graph_join_frame(*render_frame, smooth_rays);
+    led_output_publish(output);
 }
 
-static void show_joined_effect_frame(ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS], bool smooth_rays,
-                                     const effect_output_t *output)
+static void show_fire(const fire_effect_t *fire, const bool enabled[STRIP_COUNT], led_gains_t output)
 {
-    graph_join_frame(pixels, smooth_rays);
-    show_effect_frame(pixels, output);
-}
-
-static void show_fire(const fire_effect_t *fire, const bool enabled[STRIP_COUNT], const effect_output_t *output)
-{
-    static ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS];
+    ws2815_pixel_t (*pixels)[STRIP_PIXELS] = *render_frame;
     for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
         for (unsigned pixel = 0; pixel < STRIP_PIXELS; ++pixel) {
             const uint8_t height = 255 * (RING_HEIGHTS[ring][pixel] + OUTER_RADIUS) / (2 * OUTER_RADIUS);
@@ -348,38 +286,37 @@ static void show_fire(const fire_effect_t *fire, const bool enabled[STRIP_COUNT]
             pixels[ring][pixel] = fire_color(heat);
         }
     }
-    show_joined_effect_frame(pixels, true, output);
+    show_joined_effect_frame(true, output);
 }
 
 static bool is_effect(display_mode_t mode)
 {
-    return mode >= DISPLAY_FIRE && mode <= DISPLAY_SPECTRAL_RINGS;
+    return mode >= DISPLAY_FIRE && mode <= DISPLAY_PLANE_SWEEP;
 }
 
 static bool is_graph_effect(display_mode_t mode)
 {
-    return mode >= DISPLAY_ECHO && mode <= DISPLAY_SPECTRAL_RINGS;
+    return mode >= DISPLAY_ECHO && mode <= DISPLAY_PLANE_SWEEP;
 }
 
-static void show_graph_effect(display_mode_t mode, const effect_output_t *output)
+static void show_graph_effect(display_mode_t mode, led_gains_t output)
 {
-    static ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS];
-    graph_effect_render(pixels);
+    graph_effect_render(*render_frame);
     if (mode == DISPLAY_SPARKS || mode == DISPLAY_SPOTLIGHT || mode == DISPLAY_CONSTELLATIONS ||
-        mode == DISPLAY_EQUATOR || mode == DISPLAY_SPECTRAL_RINGS) {
-        show_effect_frame(pixels, output);
+        mode == DISPLAY_EQUATOR || mode == DISPLAY_SPECTRAL_RINGS || mode == DISPLAY_PLANE_SWEEP) {
+        led_output_publish(output);
         return;
     }
     const bool smooth_rays = mode == DISPLAY_POLES || mode == DISPLAY_BREATH ||
                              mode == DISPLAY_COMPASS || mode == DISPLAY_IMPRINT;
-    show_joined_effect_frame(pixels, smooth_rays, output);
+    show_joined_effect_frame(smooth_rays, output);
 }
 
 static void show_spatial_effect(display_mode_t mode, const aurora_effect_t *aurora,
                                 const tilted_ring_effect_t *tilted, const bool enabled[STRIP_COUNT],
-                                const effect_output_t *output)
+                                led_gains_t output)
 {
-    static ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS];
+    ws2815_pixel_t (*pixels)[STRIP_PIXELS] = *render_frame;
     for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
         if (!enabled[ring]) {
             memset(pixels[ring], 0, sizeof(pixels[ring]));
@@ -389,12 +326,13 @@ static void show_spatial_effect(display_mode_t mode, const aurora_effect_t *auro
             tilted_ring_render(tilted, ring, pixels[ring], STRIP_PIXELS);
         }
     }
-    show_joined_effect_frame(pixels, true, output);
+    show_joined_effect_frame(true, output);
 }
 
 static display_mode_t start_effect(unsigned index, aurora_effect_t *aurora, tilted_ring_effect_t *tilted,
                                    orbit_effect_t *orbits, fire_effect_t *fire, bool enabled[STRIP_COUNT])
 {
+    led_output_stop();
     const display_mode_t mode = EFFECTS[index];
     effect_tuning_select(EFFECT_COMMANDS[index]);
     if (mode == DISPLAY_AURORA) {
@@ -418,6 +356,7 @@ static display_mode_t start_effect(unsigned index, aurora_effect_t *aurora, tilt
             [DISPLAY_PENDULUM - DISPLAY_ECHO] = GRAPH_PENDULUM,
             [DISPLAY_EQUATOR - DISPLAY_ECHO] = GRAPH_EQUATOR,
             [DISPLAY_SPECTRAL_RINGS - DISPLAY_ECHO] = GRAPH_SPECTRAL_RINGS,
+            [DISPLAY_PLANE_SWEEP - DISPLAY_ECHO] = GRAPH_PLANE_SWEEP,
         };
         graph_effect_reset(graph_kinds[mode - DISPLAY_ECHO], esp_random());
     } else {
@@ -447,9 +386,9 @@ static ws2815_pixel_t orbit_pixel(unsigned ring, orbit_light_t light)
     };
 }
 
-static void show_orbits(const orbit_effect_t *orbits, const bool enabled[STRIP_COUNT], const effect_output_t *output)
+static void show_orbits(const orbit_effect_t *orbits, const bool enabled[STRIP_COUNT], led_gains_t output)
 {
-    static ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS];
+    ws2815_pixel_t (*pixels)[STRIP_PIXELS] = *render_frame;
     for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
         for (unsigned pixel = 0; pixel < STRIP_PIXELS; ++pixel) {
             const orbit_light_t light = enabled[ring] ? orbit_sample(orbits, ring, RING_ANGLES[ring][pixel])
@@ -457,7 +396,7 @@ static void show_orbits(const orbit_effect_t *orbits, const bool enabled[STRIP_C
             pixels[ring][pixel] = orbit_pixel(ring, light);
         }
     }
-    show_joined_effect_frame(pixels, true, output);
+    show_joined_effect_frame(true, output);
 }
 
 static int64_t show_calibration_frame(unsigned frame)
@@ -483,7 +422,7 @@ static int64_t show_calibration_frame(unsigned frame)
                 ESP_LOGI(TAG, "Calibration ring %u LED %u", ring + 1, pixel);
             }
         }
-        ESP_ERROR_CHECK(ws2815_show(STRIP_PINS[strip], pixels, STRIP_PIXELS));
+        show_strip(strip, pixels);
         if (strip == ring) {
             memset(pixels, 0, sizeof(pixels));
         }
@@ -494,7 +433,7 @@ static int64_t show_calibration_frame(unsigned frame)
 static void show_all_strips(const ws2815_pixel_t pixels[STRIP_PIXELS])
 {
     for (size_t strip = 0; strip < STRIP_COUNT; ++strip) {
-        ESP_ERROR_CHECK(ws2815_show(STRIP_PINS[strip], pixels, STRIP_PIXELS));
+        show_strip(strip, pixels);
     }
 }
 
@@ -502,6 +441,22 @@ static void clear_strips(void)
 {
     static const ws2815_pixel_t black[STRIP_PIXELS];
     show_all_strips(black);
+}
+
+static void show_ota_progress(unsigned progress)
+{
+    static ws2815_pixel_t pixels[STRIP_PIXELS];
+    const unsigned ring = STRIP_COUNT - 1;
+    const uint16_t start = RING_ANGLES[ring][0];
+    const unsigned arc = progress * 65536 / OTA_PROGRESS_FULL;
+    // Keep the entire ring within the power budget, including the shared address.
+    const ws2815_pixel_t color = progress == OTA_PROGRESS_FULL ? (ws2815_pixel_t){70, 3, 9} :
+                                                                (ws2815_pixel_t){22, 2, 65};
+    for (unsigned i = 0; i < STRIP_PIXELS; ++i) {
+        const uint16_t angle = RING_ANGLES[ring][i] - start;
+        pixels[i] = angle < arc ? color : (ws2815_pixel_t){0};
+    }
+    led_output_show_progress(pixels);
 }
 
 static void show_white(uint8_t level)
@@ -538,7 +493,7 @@ static uint8_t highlight_channel(uint8_t channel)
 static void show_manual_ring(unsigned ring, ws2815_pixel_t *pixels, unsigned highlight)
 {
     if (highlight / STRIP_PIXELS != ring) {
-        ESP_ERROR_CHECK(ws2815_show(STRIP_PINS[ring], pixels, STRIP_PIXELS));
+        show_strip(ring, pixels);
         return;
     }
     const unsigned pixel = highlight % STRIP_PIXELS;
@@ -546,9 +501,8 @@ static void show_manual_ring(unsigned ring, ws2815_pixel_t *pixels, unsigned hig
     pixels[pixel] = (ws2815_pixel_t){
         highlight_channel(color.red), highlight_channel(color.green), highlight_channel(color.blue),
     };
-    const esp_err_t result = ws2815_show(STRIP_PINS[ring], pixels, STRIP_PIXELS);
+    show_strip(ring, pixels);
     pixels[pixel] = color;
-    ESP_ERROR_CHECK(result);
 }
 
 void app_main(void)
@@ -566,16 +520,18 @@ void app_main(void)
     aurora_effect_t aurora;
     tilted_ring_effect_t tilted;
     orbit_effect_t orbits;
-    ESP_ERROR_CHECK(ws2815_init(STRIP_PINS, STRIP_COUNT, STRIP_PIXELS));
+    ESP_ERROR_CHECK(led_output_init(STRIP_PINS));
+    clear_strips();
     ESP_ERROR_CHECK(nvs_flash_init());
     effect_config_load();
     effect_tuning_load();
     effect_tuning_select(EFFECT_COMMANDS[0]);
     effect_config_t config;
     unsigned last_effect_revision = effect_config_get(0, &config);
-    const effect_output_t boot_output = effect_output(&config, 0);
+    const led_gains_t boot_output = effect_output(&config, 0);
     aurora_reset(&aurora);
-    show_spatial_effect(DISPLAY_AURORA, &aurora, &tilted, enabled, &boot_output);
+    render_frame = led_output_begin_frame(0, true);
+    show_spatial_effect(DISPLAY_AURORA, &aurora, &tilted, enabled, boot_output);
     ESP_LOGI(TAG, "Aurora effect started at boot");
     ESP_ERROR_CHECK(ota_start());
     ESP_ERROR_CHECK(ble_start(STRIP_COUNT, STRIP_PIXELS));
@@ -590,9 +546,12 @@ void app_main(void)
     audio_features_t audio = {0};
     int64_t audio_armed_at = 0;
     int64_t next_step = 0;
+    int64_t last_timed_step = 0;
     int64_t white_pulse_end = 0;
     unsigned white_test_step = 0;
     bool white_on = false;
+    int last_ota_progress = OTA_PROGRESS_IDLE;
+    int64_t ota_display_started = 0;
     static ws2815_pixel_t manual_pixels[STRIP_COUNT][STRIP_PIXELS];
     unsigned selected = TOTAL_PIXELS;
     bool movable = false;
@@ -602,7 +561,35 @@ void app_main(void)
     const bool inspect_enabled[STRIP_COUNT] = {true, true, true};
 
     for (;;) {
-        const int64_t now = esp_timer_get_time();
+        int64_t now = esp_timer_get_time();
+        const int progress = ota_progress();
+        if (progress != OTA_PROGRESS_IDLE) {
+            if (last_ota_progress == OTA_PROGRESS_IDLE) {
+                ota_display_started = now;
+            }
+            if (progress != last_ota_progress) {
+                show_ota_progress(progress);
+                last_ota_progress = progress;
+            }
+            vTaskDelay(pdMS_TO_TICKS(OTA_PROGRESS_POLL_MS));
+            continue;
+        }
+        if (last_ota_progress != OTA_PROGRESS_IDLE) {
+            led_output_hide_progress();
+            last_ota_progress = OTA_PROGRESS_IDLE;
+            now = esp_timer_get_time();
+            const int64_t elapsed = now - ota_display_started;
+            next_step += elapsed;
+            white_pulse_end += elapsed;
+            audio_armed_at += elapsed;
+            if (inspect_repeat_at > 0) {
+                inspect_repeat_at += elapsed;
+            }
+            if (last_timed_step > 0) {
+                last_timed_step += elapsed;
+            }
+            audio_input_discard_events();
+        }
         if (mode == DISPLAY_WHITE_PULSE && now >= white_pulse_end) {
             if (white_on) {
                 clear_strips();
@@ -698,11 +685,17 @@ void app_main(void)
                 mode = start_effect(effect_index, &aurora, &tilted, &orbits, &fire, enabled);
                 aurora_reacting = false;
                 paused = false;
+                now = esp_timer_get_time();
                 next_step = now;
+                last_timed_step = 0;
             } else if (command == 'p' && (is_effect(mode) || mode == DISPLAY_WAVE ||
                                           mode == DISPLAY_HEIGHT_SWEEP || mode == DISPLAY_AUDIO_SWEEP)) {
                 paused = !paused;
+                if (paused && is_effect(mode)) {
+                    led_output_stop();
+                }
                 next_step = now + WAVE_STEP_US;
+                last_timed_step = 0;
             } else if (command == 'x') {
                 clear_strips();
                 mode = DISPLAY_IDLE;
@@ -735,6 +728,11 @@ void app_main(void)
             fire_accent(&fire, clap);
         } else if (mode == DISPLAY_EQUATOR && !paused && sharp_impulse && clap) {
             graph_effect_accent(clap);
+        } else if (mode == DISPLAY_PLANE_SWEEP && !paused && has_pulse) {
+            if (clap && (audio_event.clap ||
+                         (audio_event.transient && audio_event.brightness >= TUNING(PLANE_TRANSIENT_THRESHOLD)))) {
+                graph_effect_accent(clap);
+            }
         } else if ((mode == DISPLAY_SPARKS || mode == DISPLAY_SPOTLIGHT || mode == DISPLAY_CONSTELLATIONS ||
                     mode == DISPLAY_PENDULUM) &&
                    !paused && has_pulse) {
@@ -849,7 +847,9 @@ void app_main(void)
                 effect_revision = effect_config_get(effect_index, &config);
                 aurora_reacting = false;
                 paused = false;
+                now = esp_timer_get_time();
                 next_step = now;
+                last_timed_step = 0;
             }
             if (pressed[2] != pressed[3]) {
                 audio_input_adjust_sensitivity(pressed[3]);
@@ -884,6 +884,8 @@ void app_main(void)
                 refresh = true;
             }
         }
+        const bool time_based_motion = mode == DISPLAY_SPECTRAL_RINGS || mode == DISPLAY_PLANE_SWEEP;
+        uint32_t effect_step_us = 0;
         if ((diagnostic_animation || is_effect(mode)) &&
             !paused && (mode != DISPLAY_AUDIO_SWEEP || audio_active) && now >= next_step) {
             if (mode == DISPLAY_WAVE) {
@@ -903,7 +905,13 @@ void app_main(void)
             } else if (mode == DISPLAY_ORBITS) {
                 orbit_tick(&orbits, sound_level, config.idle_speed, config.sound_speed);
             } else if (is_graph_effect(mode)) {
-                graph_effect_tick(sound_level, audio.bands, config.idle_speed, config.sound_speed);
+                float frame_ticks = 1.0f;
+                if (time_based_motion) {
+                    const int64_t elapsed = last_timed_step == 0 ? LED_FRAME_PERIOD_US : now - last_timed_step;
+                    frame_ticks = elapsed < WAVE_STEP_US ? elapsed / (float)WAVE_STEP_US : 1.0f;
+                    last_timed_step = now;
+                }
+                graph_effect_tick(sound_level, audio.bands, config.idle_speed, config.sound_speed, frame_ticks);
             } else {
                 band_height += mode == DISPLAY_AUDIO_SWEEP ? AUDIO_HEIGHT_STEP : HEIGHT_STEP;
                 if (band_height > OUTER_RADIUS) {
@@ -919,11 +927,25 @@ void app_main(void)
             const unsigned speed = is_effect(mode) ?
                 blend_percent(config.idle_speed, config.sound_speed,
                               mode == DISPLAY_FIRE ? fire_activity(&fire) : sound_level) : 100;
-            const bool fixed_cadence = mode == DISPLAY_ORBITS || mode == DISPLAY_SPECTRAL_RINGS;
-            next_step = now + (fixed_cadence ? WAVE_STEP_US : WAVE_STEP_US * 100 / speed);
+            const int64_t interval = time_based_motion ? LED_FRAME_PERIOD_US :
+                                     mode == DISPLAY_ORBITS ? WAVE_STEP_US : WAVE_STEP_US * 100 / speed;
+            if (is_effect(mode)) {
+                if (!refresh) {
+                    effect_step_us = interval;
+                }
+                next_step += interval;
+                if (next_step <= now) {
+                    next_step = now + interval;
+                }
+            } else {
+                next_step = now + interval;
+            }
             refresh = true;
         }
-        const effect_output_t output = effect_output(&config, mode == DISPLAY_FIRE ? fire_activity(&fire) : sound_level);
+        const led_gains_t output = effect_output(&config, mode == DISPLAY_FIRE ? fire_activity(&fire) : sound_level);
+        if (refresh && is_effect(mode)) {
+            render_frame = led_output_begin_frame(effect_step_us, !paused);
+        }
         if (refresh && mode == DISPLAY_WAVE) {
             show_wave(position, enabled);
         } else if (refresh && mode == DISPLAY_HEIGHT_SWEEP) {
@@ -931,17 +953,24 @@ void app_main(void)
         } else if (refresh && mode == DISPLAY_AUDIO_SWEEP && audio_active) {
             show_height_band(band_height, audio_brightness, enabled);
         } else if (refresh && mode == DISPLAY_FIRE) {
-            show_fire(&fire, enabled, &output);
+            show_fire(&fire, enabled, output);
         } else if (refresh && (mode == DISPLAY_AURORA || mode == DISPLAY_TILTED_RING)) {
-            show_spatial_effect(mode, &aurora, &tilted, enabled, &output);
+            show_spatial_effect(mode, &aurora, &tilted, enabled, output);
         } else if (refresh && mode == DISPLAY_ORBITS) {
-            show_orbits(&orbits, enabled, &output);
+            show_orbits(&orbits, enabled, output);
         } else if (refresh && is_graph_effect(mode)) {
-            show_graph_effect(mode, &output);
+            show_graph_effect(mode, output);
         }
         if (mode != DISPLAY_AURORA) {
             aurora_reacting = false;
         }
-        vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
+        TickType_t delay = pdMS_TO_TICKS(BUTTON_POLL_MS);
+        if (is_effect(mode) && !paused) {
+            const int64_t until_step = next_step - esp_timer_get_time();
+            if (until_step < BUTTON_POLL_MS * 1000) {
+                delay = until_step > 0 ? pdMS_TO_TICKS((until_step + 999) / 1000) : 1;
+            }
+        }
+        vTaskDelay(delay);
     }
 }

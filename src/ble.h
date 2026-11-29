@@ -24,3 +24,5 @@ void ble_report_microphone(uint16_t rms, uint16_t background, uint16_t clap_thre
 void ble_report_sensitivity(uint8_t level, uint8_t levels);
 void ble_report_voice(uint16_t raw, uint16_t edge, uint16_t edge_gate, uint8_t spectral_peak,
                       uint8_t level, uint8_t count);
+void ble_report_frame(bool overlapped, uint32_t preparation_us, uint32_t transmit_us);
+void ble_report_render(bool overlapped, uint32_t render_us);

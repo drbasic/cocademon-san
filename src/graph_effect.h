@@ -22,10 +22,12 @@ typedef enum {
     GRAPH_PENDULUM,
     GRAPH_EQUATOR,
     GRAPH_SPECTRAL_RINGS,
+    GRAPH_PLANE_SWEEP,
 } graph_effect_kind_t;
 
 void graph_effect_reset(graph_effect_kind_t kind, uint32_t seed);
 void graph_effect_accent(uint8_t strength);
-void graph_effect_tick(uint8_t sound, const uint8_t bands[AUDIO_BANDS], uint8_t idle_speed, uint8_t sound_speed);
+void graph_effect_tick(uint8_t sound, const uint8_t bands[AUDIO_BANDS], uint8_t idle_speed, uint8_t sound_speed,
+                       float frame_ticks);
 void graph_effect_render(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS]);
 void graph_join_frame(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS], bool smooth_rays);

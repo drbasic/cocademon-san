@@ -161,6 +161,7 @@ static int begin_transfer(uint16_t connection, const uint8_t *packet)
         abort_transfer();
         return BLE_ATT_ERR_UNLIKELY;
     }
+    ota_report_progress(0, size);
     ESP_LOGI(TAG, "Receiving %zu encrypted bytes for %s", size, target->label);
     return 0;
 }
@@ -177,6 +178,7 @@ static bool write_image_bytes(const uint8_t *bytes, size_t size)
             return false;
         }
         transfer.written += size;
+        ota_report_progress(transfer.written, transfer.size);
     }
     return true;
 }
@@ -235,6 +237,7 @@ static int finish_transfer(const uint8_t *expected_tag)
         return BLE_ATT_ERR_UNLIKELY;
     }
     reboot_pending = true;
+    ota_report_complete();
     ESP_LOGI(TAG, "Image verified, booting %s", transfer.target->label);
     if (esp_timer_start_once(reboot_timer, 700000) != ESP_OK) {
         esp_restart();

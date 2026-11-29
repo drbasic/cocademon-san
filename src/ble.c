@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "host/ble_hs.h"
@@ -26,6 +27,14 @@ static atomic_uint sensitivity_status;
 static portMUX_TYPE microphone_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t microphone_status[8];
 static uint8_t voice_status[9];
+static portMUX_TYPE frame_stats_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t completed_frames;
+static uint32_t overlapped_frames;
+static uint32_t total_preparation_us;
+static uint32_t total_transmit_us;
+static uint32_t rendered_samples;
+static uint32_t total_render_us;
+static uint32_t overlapped_samples;
 
 void ble_report_point(uint8_t ring, uint8_t pixel, bool movable)
 {
@@ -50,6 +59,41 @@ static const ble_uuid128_t effect_config_uuid = BLE_UUID128_INIT(
     0x07, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
 static const ble_uuid128_t effect_config_service_uuid = BLE_UUID128_INIT(
     0x08, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+static const ble_uuid128_t frame_stats_uuid = BLE_UUID128_INIT(
+    0x21, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+
+void ble_report_frame(bool overlapped, uint32_t preparation_us, uint32_t transmit_us)
+{
+    portENTER_CRITICAL(&frame_stats_lock);
+    ++completed_frames;
+    overlapped_frames += overlapped;
+    total_preparation_us += preparation_us;
+    total_transmit_us += transmit_us;
+    portEXIT_CRITICAL(&frame_stats_lock);
+}
+
+void ble_report_render(bool overlapped, uint32_t render_us)
+{
+    portENTER_CRITICAL(&frame_stats_lock);
+    ++rendered_samples;
+    total_render_us += render_us;
+    overlapped_samples += overlapped;
+    portEXIT_CRITICAL(&frame_stats_lock);
+}
+
+static int read_frame_stats(uint16_t conn_handle, uint16_t attr_handle,
+                            struct ble_gatt_access_ctxt *access, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+    portENTER_CRITICAL(&frame_stats_lock);
+    const uint32_t stats[] = {(uint32_t)esp_timer_get_time(), completed_frames, overlapped_frames,
+                              total_preparation_us, total_transmit_us,
+                              rendered_samples, total_render_us, overlapped_samples};
+    portEXIT_CRITICAL(&frame_stats_lock);
+    return os_mbuf_append(access->om, stats, sizeof(stats)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
 
 void ble_report_voice(uint16_t raw, uint16_t edge, uint16_t edge_gate, uint8_t spectral_peak,
                       uint8_t level, uint8_t count)
@@ -258,6 +302,8 @@ static const struct ble_gatt_svc_def effect_config_service[] = {
             TUNING_CHARACTERISTIC(y, 0x1e),
             TUNING_CHARACTERISTIC(q, 0x1f),
             TUNING_CHARACTERISTIC(S, 0x20),
+            {.uuid = &frame_stats_uuid.u, .access_cb = read_frame_stats, .flags = BLE_GATT_CHR_F_READ},
+            TUNING_CHARACTERISTIC(H, 0x22),
             {0},
         },
     },

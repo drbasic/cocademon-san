@@ -170,6 +170,16 @@
       "red": 100,
       "green": 100,
       "blue": 100
+    },
+    "H": {
+      "idle_brightness": 100,
+      "sound_brightness": 100,
+      "idle_speed": 100,
+      "sound_speed": 100,
+      "accent": 100,
+      "red": 100,
+      "green": 100,
+      "blue": 100
     }
   },
   "tuning": {
@@ -427,6 +437,16 @@
       "sound_glow": 1,
       "hue_shift": 28,
       "pattern_sharpness": 0.65
+    },
+    "H": {
+      "shot_seconds": 1.8,
+      "half_width": 0.095,
+      "travel": 1,
+      "edge_hue": 193,
+      "idle_seconds": 10,
+      "idle_glow": 0.12,
+      "idle_hue": 34,
+      "transient_threshold": 16
     }
   }
 }

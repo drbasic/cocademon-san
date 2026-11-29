@@ -1,6 +1,7 @@
 #include "ota.h"
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #include "esp_event.h"
@@ -31,6 +32,7 @@ static esp_netif_t *ota_ap;
 static esp_timer_handle_t station_retry;
 static unsigned station_attempts;
 static SemaphoreHandle_t update_lock;
+static atomic_int progress = OTA_PROGRESS_IDLE;
 
 bool ota_try_claim(void)
 {
@@ -39,7 +41,24 @@ bool ota_try_claim(void)
 
 void ota_release(void)
 {
+    atomic_store(&progress, OTA_PROGRESS_IDLE);
     xSemaphoreGive(update_lock);
+}
+
+int ota_progress(void)
+{
+    return atomic_load(&progress);
+}
+
+void ota_report_progress(size_t written, size_t total)
+{
+    const unsigned amount = (uint64_t)written * OTA_PROGRESS_FULL / total;
+    atomic_store(&progress, amount < OTA_PROGRESS_FULL ? amount : OTA_PROGRESS_FULL - 1);
+}
+
+void ota_report_complete(void)
+{
+    atomic_store(&progress, OTA_PROGRESS_FULL);
 }
 
 void ota_confirm_running(void)
@@ -206,6 +225,7 @@ static esp_err_t upload(httpd_req_t *request)
         return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Не удалось начать запись");
     }
 
+    ota_report_progress(0, request->content_len);
     char buffer[1024];
     size_t remaining = request->content_len;
     while (remaining > 0) {
@@ -218,6 +238,7 @@ static esp_err_t upload(httpd_req_t *request)
             return ESP_FAIL;
         }
         remaining -= received;
+        ota_report_progress(request->content_len - remaining, request->content_len);
     }
 
     result = esp_ota_end(handle);
@@ -230,6 +251,7 @@ static esp_err_t upload(httpd_req_t *request)
         return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Не удалось выбрать новый образ");
     }
 
+    ota_report_complete();
     httpd_resp_set_type(request, "text/plain; charset=utf-8");
     httpd_resp_sendstr(request, "Прошивка записана. Плата перезапускается.");
     vTaskDelay(pdMS_TO_TICKS(500));

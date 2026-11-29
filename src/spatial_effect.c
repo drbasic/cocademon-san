@@ -83,9 +83,12 @@ void aurora_tick(aurora_effect_t *effect, uint8_t sound)
     }
 }
 
-static float band(float distance, float width)
+static float band(float distance, float inverse_width)
 {
-    const float level = fmaxf(0.0f, 1.0f - fabsf(distance) / width);
+    const float level = 1.0f - fabsf(distance) * inverse_width;
+    if (level <= 0.0f) {
+        return 0.0f;
+    }
     return level * level * (3.0f - 2.0f * level);
 }
 
@@ -94,25 +97,40 @@ void aurora_render(const aurora_effect_t *effect, unsigned ring, ws2815_pixel_t 
     const float dx = cosf(effect->phase);
     const float dy = sinf(effect->phase);
     const float width = TUNING(AURORA_BAND_WIDTH) + TUNING(AURORA_SOUND_WIDTH) * effect->sound;
+    const float green_width = 1.0f / width;
+    const float violet_width = 1.0f / (width + TUNING(AURORA_VIOLET_WIDTH));
+    const float pulse_width = 1.0f / TUNING(AURORA_PULSE_WIDTH);
     const float quiet_glow = TUNING(AURORA_IDLE_GLOW);
     const float ambient = quiet_glow + (1.0f - quiet_glow) * effect->sound;
     const float white_peak = TUNING(AURORA_WHITE_PEAK);
+    unsigned active[AURORA_PULSES];
+    unsigned active_count = 0;
+    for (unsigned slot = 0; slot < AURORA_PULSES; ++slot) {
+        if (effect->pulses[slot].strength > 0.0f) {
+            active[active_count++] = slot;
+        }
+    }
     for (unsigned i = 0; i < count; ++i) {
         const spatial_point_t point = coordinates[ring][i];
         const float along = dx * point.x + dy * point.y;
-        const float green = band(0.78f * along + 0.55f * point.z - 0.26f, width);
-        const float violet = band(0.62f * along - 0.62f * point.z + 0.28f, width + TUNING(AURORA_VIOLET_WIDTH));
-        const float wave_axis = 0.45f * point.x - 0.35f * point.y + 0.82f * point.z;
+        const float green = band(0.78f * along + 0.55f * point.z - 0.26f, green_width);
+        const float violet = band(0.62f * along - 0.62f * point.z + 0.28f, violet_width);
         float accent = 0.0f;
-        for (unsigned slot = 0; slot < AURORA_PULSES; ++slot) {
-            const float front = band(wave_axis - effect->pulses[slot].position, TUNING(AURORA_PULSE_WIDTH));
-            accent = fmaxf(accent, effect->pulses[slot].strength * front);
+        if (active_count > 0) {
+            const float wave_axis = 0.45f * point.x - 0.35f * point.y + 0.82f * point.z;
+            for (unsigned index = 0; index < active_count; ++index) {
+                const unsigned slot = active[index];
+                const float front = band(wave_axis - effect->pulses[slot].position, pulse_width);
+                accent = fmaxf(accent, effect->pulses[slot].strength * front);
+            }
         }
+        const float base = (1.0f - accent) * ambient;
+        const float white = white_peak * accent;
         // The installed RGB channel order swaps red and green.
         pixels[i] = (ws2815_pixel_t){
-            .red = (uint8_t)((1.0f - accent) * ambient * (2.0f + 14.0f * green) + white_peak * accent),
-            .green = (uint8_t)((1.0f - accent) * ambient * (2.0f + 15.0f * violet) + white_peak * accent),
-            .blue = (uint8_t)((1.0f - accent) * ambient * (5.0f + 6.0f * green + 13.0f * violet) + white_peak * accent),
+            .red = (uint8_t)(base * (2.0f + 14.0f * green) + white),
+            .green = (uint8_t)(base * (2.0f + 15.0f * violet) + white),
+            .blue = (uint8_t)(base * (5.0f + 6.0f * green + 13.0f * violet) + white),
         };
     }
 }
@@ -159,11 +177,13 @@ void tilted_ring_render(const tilted_ring_effect_t *effect, unsigned ring,
     const float quiet_glow = TUNING(RING_IDLE_GLOW);
     const float ambient = quiet_glow + (1.0f - quiet_glow) * fmaxf(effect->sound, effect->boost);
     const float flash_peak = TUNING(RING_FLASH_PEAK) * effect->boost * effect->boost;
+    const float line_width = 1.0f / TUNING(RING_WIDTH);
+    const float trail_width = 1.0f / TUNING(RING_TRAIL_WIDTH);
     for (unsigned i = 0; i < count; ++i) {
         const spatial_point_t point = coordinates[ring][i];
-        const float line = band(x * point.x + y * point.y + z * point.z, TUNING(RING_WIDTH));
+        const float line = band(x * point.x + y * point.y + z * point.z, line_width);
         const float trail = (1.0f - line) *
-            band(trail_x * point.x + trail_y * point.y + z * point.z, TUNING(RING_TRAIL_WIDTH));
+            band(trail_x * point.x + trail_y * point.y + z * point.z, trail_width);
         const float sheen = 0.5f + 0.5f * point.z;
         const float flash = flash_peak * line;
         pixels[i] = (ws2815_pixel_t){

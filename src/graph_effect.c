@@ -21,8 +21,8 @@ typedef struct {
 
 enum {
     ECHO_COUNT = 3, SPARK_COUNT = 16, SPARK_PATH_HISTORY = 3, ASTEROID_COUNT = 5,
-    WEAVE_THREADS = 3, WEAVE_HUES = 72,
-    REVERSE = 0x80, NO_DISTANCE = 1000, SOUND_HISTORY = 64,
+    WEAVE_THREADS = 3, WEAVE_HUES = 72, PLANE_SHOTS = 12,
+    REVERSE = 0x80, NO_DISTANCE = 1000, SOUND_HISTORY = 64, HORIZONTAL_RING = 2,
 };
 
 typedef struct {
@@ -72,6 +72,11 @@ typedef struct {
     float phase, level;
 } spectral_ring_t;
 
+typedef struct {
+    float progress;
+    bool active;
+} plane_shot_t;
+
 _Static_assert(NODE_COUNT <= 8, "Spark routes store visited junctions in one byte");
 _Static_assert((int)GRAPH_RINGS == (int)AUDIO_BANDS, "Each spectral ring needs one frequency band");
 
@@ -93,6 +98,8 @@ static struct {
     pendulum_t pendulum;
     equator_t equator;
     spectral_ring_t spectral_rings[GRAPH_RINGS];
+    plane_shot_t plane_shots[PLANE_SHOTS];
+    unsigned next_plane_shot;
     float travel, pending_impact;
 } effect;
 
@@ -211,6 +218,12 @@ static float glow(float distance, float width)
 {
     const float level = clamp(1.0f - fabsf(distance) / width);
     return level * (2.0f - level);
+}
+
+static float glow_with_inverse_width(float distance, float inverse_width)
+{
+    const float level = 1.0f - fabsf(distance) * inverse_width;
+    return level > 0.0f ? level * (2.0f - level) : 0.0f;
 }
 
 static void light(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS], graph_pixel_t p,
@@ -338,29 +351,42 @@ static void render_poles(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     const float progress = fminf(1.0f, effect.phase / 0.69f);
     const float top = 1.12f + (meeting - 1.12f) * progress;
     const float bottom = -1.12f + (meeting + 1.12f) * progress;
+    const bool show_bands = effect.phase < 0.77f;
+    const bool show_wave = effect.phase >= 0.69f;
+    const bool show_flash = effect.accent > 0.03f;
+    const float band_width = 1.0f / (TUNING(POLES_BAND_WIDTH) + TUNING(POLES_SOUND_BAND_WIDTH) * effect.fill);
+    const float fade = brightness * clamp((0.77f - effect.phase) / 0.10f);
+    const float age = (effect.phase - 0.69f) / 0.31f;
+    const float wave_width = 1.0f / TUNING(POLES_WAVE_WIDTH);
+    const float flash_width = 1.0f / TUNING(POLES_FLASH_WIDTH);
     for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
         for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
             const graph_pixel_t p = {ring, pixel};
-            const float height = RING_HEIGHTS[ring][pixel] / (float)OUTER_RADIUS;
-            if (effect.phase < 0.77f) {
-                const float width = TUNING(POLES_BAND_WIDTH) + TUNING(POLES_SOUND_BAND_WIDTH) * effect.fill;
-                const float fade = brightness * clamp((0.77f - effect.phase) / 0.10f);
-                const float cyan = glow(height - top, width) * fade;
-                const float amber = glow(height - bottom, width) * fade;
-                light(frame, p, 6.0f * cyan + 115.0f * amber,
-                      88.0f * cyan + 51.0f * amber, 132.0f * cyan + 5.0f * amber);
-            }
-            if (ring == 2) {
-                const float azimuth = (RING_ANGLES[ring][pixel] & 0x7fff) / 32768.0f;
-                const float spread = fminf(azimuth, 1.0f - azimuth);
-                if (effect.phase >= 0.69f) {
-                    const float age = (effect.phase - 0.69f) / 0.31f;
-                    const float wave = glow(spread - age * 0.62f, TUNING(POLES_WAVE_WIDTH)) * (1.0f - age) * brightness;
-                    light(frame, p, 102.0f * wave, 64.0f * wave, 132.0f * wave);
+            if (show_bands) {
+                const float height = RING_HEIGHTS[ring][pixel] * (1.0f / OUTER_RADIUS);
+                const float cyan = glow_with_inverse_width(height - top, band_width) * fade;
+                const float amber = glow_with_inverse_width(height - bottom, band_width) * fade;
+                if (cyan > 0.0f || amber > 0.0f) {
+                    light(frame, p, 6.0f * cyan + 115.0f * amber,
+                          88.0f * cyan + 51.0f * amber, 132.0f * cyan + 5.0f * amber);
                 }
-                if (effect.accent > 0.03f) {
-                    const float flash = glow(spread - effect.travel, TUNING(POLES_FLASH_WIDTH)) * effect.accent * TUNING(POLES_FLASH_GAIN);
-                    light(frame, p, 148.0f * flash, 124.0f * flash, 158.0f * flash);
+            }
+            if (ring == HORIZONTAL_RING && (show_wave || show_flash)) {
+                const unsigned azimuth = RING_ANGLES[ring][pixel] & 0x7fff;
+                const float spread = (azimuth <= 16384 ? azimuth : 32768 - azimuth) * (1.0f / 32768.0f);
+                if (show_wave) {
+                    const float wave = glow_with_inverse_width(spread - age * 0.62f, wave_width) *
+                                       (1.0f - age) * brightness;
+                    if (wave != 0.0f) {
+                        light(frame, p, 102.0f * wave, 64.0f * wave, 132.0f * wave);
+                    }
+                }
+                if (show_flash) {
+                    const float flash = glow_with_inverse_width(spread - effect.travel, flash_width) *
+                                        effect.accent * TUNING(POLES_FLASH_GAIN);
+                    if (flash > 0.0f) {
+                        light(frame, p, 148.0f * flash, 124.0f * flash, 158.0f * flash);
+                    }
                 }
             }
         }
@@ -372,6 +398,11 @@ static void render_breath(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     const float dx = 0.82f * cosf(effect.travel);
     const float dy = 0.82f * sinf(effect.travel);
     const float quiet = 1.0f - TUNING(BREATH_VOICE_DIP) * effect.fill;
+    const float crest_tilt = TUNING(BREATH_CREST_TILT);
+    const float crest_height = TUNING(BREATH_CREST_HEIGHT);
+    const float crest_width = 1.0f / TUNING(BREATH_CREST_WIDTH);
+    const float ripple_width = 1.0f / TUNING(BREATH_RIPPLE_WIDTH);
+    const float ripple_gain = TUNING(BREATH_RIPPLE_GAIN) * effect.accent;
     for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
         bool drawn[GRAPH_RINGS][GRAPH_PIXELS] = {0};
         const bool outer = surface == SURFACE_OUTER;
@@ -379,6 +410,8 @@ static void render_breath(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
         const float outline = outer ? TUNING(BREATH_OUTSIDE_GLOW) : 0.0f;
         const float inner_outline = outer ? 0.0f : TUNING(BREATH_INSIDE_GLOW);
         const float density = body * (outer ? 0.25f + 0.75f * body : body);
+        const float body_gain = density * TUNING(BREATH_BODY_GAIN);
+        const float warm = outer ? 1.0f : 0.25f;
         for (unsigned a = 0; a < ARC_COUNT; ++a) {
             const graph_arc_t *arc = &GRAPH_ARCS[surface][a];
             const spatial_point_t *points = spatial_ring_points(arc->ring);
@@ -390,13 +423,12 @@ static void render_breath(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
                 drawn[p.ring][p.pixel] = true;
                 const spatial_point_t point = points[p.pixel];
                 const float azimuth = dx * point.x + dy * point.y;
-                const float crest = glow(azimuth + TUNING(BREATH_CREST_TILT) * point.z - TUNING(BREATH_CREST_HEIGHT),
-                                         TUNING(BREATH_CREST_WIDTH)) * quiet;
-                const float height = RING_HEIGHTS[p.ring][p.pixel] / (float)OUTER_RADIUS;
-                const float ripple = glow(height + 1.0f - effect.phase, TUNING(BREATH_RIPPLE_WIDTH)) * effect.accent *
-                                     TUNING(BREATH_RIPPLE_GAIN);
-                const float level = density * (0.42f + 0.14f * height) * TUNING(BREATH_BODY_GAIN);
-                const float warm = outer ? 1.0f : 0.25f;
+                const float crest = glow_with_inverse_width(azimuth + crest_tilt * point.z - crest_height,
+                                                           crest_width) * quiet;
+                const float height = RING_HEIGHTS[p.ring][p.pixel] * (1.0f / OUTER_RADIUS);
+                const float ripple = ripple_gain > 0.0f ?
+                    glow_with_inverse_width(height + 1.0f - effect.phase, ripple_width) * ripple_gain : 0.0f;
+                const float level = (0.42f + 0.14f * height) * body_gain;
                 light(frame, p, 3.0f * outline + 9.0f * level * warm + 11.0f * ripple + 1.8f * crest * outline,
                       outline + inner_outline + 8.0f * level + 14.0f * ripple + 1.1f * crest,
                       outline + 2.0f * inner_outline + 15.0f * level + 21.0f * ripple +
@@ -1033,20 +1065,29 @@ static void render_compass(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
 {
     const float dx = cosf(effect.phase);
     const float dy = sinf(effect.phase);
+    const float depth = TUNING(COMPASS_SWEEP_DEPTH);
+    struct {
+        float center, inverse_width, brightness;
+    } bands[AUDIO_BANDS];
+    for (unsigned band = 0; band < AUDIO_BANDS; ++band) {
+        const float level = clamp(effect.bands[band] / 255.0f * effect_tuning_frame[TUNE_COMPASS_BASS_GAIN + band]);
+        bands[band].center = (band - 1.0f) * TUNING(COMPASS_BAND_SPACING);
+        bands[band].inverse_width = 1.0f / (TUNING(COMPASS_BAND_WIDTH) + TUNING(COMPASS_SOUND_WIDTH) * level);
+        bands[band].brightness = TUNING(COMPASS_IDLE_GLOW) + TUNING(COMPASS_SOUND_GLOW) * level;
+    }
     for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
         const spatial_point_t *points = spatial_ring_points(ring);
         for (unsigned i = 0; i < GRAPH_PIXELS; ++i) {
             const graph_pixel_t p = {ring, i};
-            const float height = RING_HEIGHTS[ring][i] / (float)OUTER_RADIUS;
-            const float sweep = 1.0f - TUNING(COMPASS_SWEEP_DEPTH) *
-                                        (1.0f - points[i].x * dx - points[i].y * dy);
+            const float height = RING_HEIGHTS[ring][i] * (1.0f / OUTER_RADIUS);
+            const float sweep = 1.0f - depth * (1.0f - points[i].x * dx - points[i].y * dy);
             for (unsigned band = 0; band < AUDIO_BANDS; ++band) {
-                const float level = clamp(effect.bands[band] / 255.0f * effect_tuning_frame[TUNE_COMPASS_BASS_GAIN + band]);
-                const float center = (band - 1.0f) * TUNING(COMPASS_BAND_SPACING);
-                const float palette = glow(height - center, TUNING(COMPASS_BAND_WIDTH) + TUNING(COMPASS_SOUND_WIDTH) * level);
-                const float amount = palette * (TUNING(COMPASS_IDLE_GLOW) + TUNING(COMPASS_SOUND_GLOW) * level) * sweep;
-                light(frame, p, BAND_COLORS[band][0] * amount, BAND_COLORS[band][1] * amount,
-                      BAND_COLORS[band][2] * amount);
+                const float palette = glow_with_inverse_width(height - bands[band].center, bands[band].inverse_width);
+                if (palette > 0.0f) {
+                    const float amount = palette * bands[band].brightness * sweep;
+                    light(frame, p, BAND_COLORS[band][0] * amount, BAND_COLORS[band][1] * amount,
+                          BAND_COLORS[band][2] * amount);
+                }
             }
         }
     }
@@ -1143,18 +1184,23 @@ static void render_pendulum(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     const float travel = pendulum->angle / PENDULUM_LIMIT;
     const float velocity = pendulum->velocity / (1.4142136f * TUNING(PENDULUM_IDLE_STEP));
     const float tail = TUNING(PENDULUM_TRAIL_OFFSET) * fmaxf(-1.0f, fminf(1.0f, velocity));
+    const float core_width = 1.0f / TUNING(PENDULUM_CORE_WIDTH);
+    const float trail_width = 1.0f / TUNING(PENDULUM_TRAIL_WIDTH);
+    const float core_glow = TUNING(PENDULUM_CORE_GLOW);
+    const float trail_glow = TUNING(PENDULUM_TRAIL_GLOW);
     for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
         for (unsigned side = 0; side < 2; ++side) {
             const uint8_t route = pendulum->route[side];
             const unsigned length = arc_length(route_arc(surface, route));
+            const float step = (side == 0 ? 1.0f : -1.0f) / (length - 1);
             for (unsigned i = 0; i < length; ++i) {
-                const float p = (side == 0 ? 1.0f : -1.0f) * i / (length - 1);
-                const float core = glow(p - travel, TUNING(PENDULUM_CORE_WIDTH));
-                const float trace = glow(p - travel + tail, TUNING(PENDULUM_TRAIL_WIDTH)) * (1.0f - core) *
-                                    TUNING(PENDULUM_TRAIL_GLOW);
-                light(frame, route_pixel(surface, route, i), 116.0f * core * TUNING(PENDULUM_CORE_GLOW) + 20.0f * trace,
-                      143.0f * core * TUNING(PENDULUM_CORE_GLOW) + 75.0f * trace,
-                      155.0f * core * TUNING(PENDULUM_CORE_GLOW) + 99.0f * trace);
+                const float p = i * step;
+                const float core = glow_with_inverse_width(p - travel, core_width);
+                const float trace = glow_with_inverse_width(p - travel + tail, trail_width) * (1.0f - core) * trail_glow;
+                if (core > 0.0f || trace > 0.0f) {
+                    light(frame, route_pixel(surface, route, i), 116.0f * core * core_glow + 20.0f * trace,
+                          143.0f * core * core_glow + 75.0f * trace, 155.0f * core * core_glow + 99.0f * trace);
+                }
             }
         }
     }
@@ -1228,7 +1274,6 @@ static void tick_equator(uint8_t sound)
 
 static void render_equator(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
 {
-    enum { HORIZONTAL_RING = 2 };
     const equator_t *equator = &effect.equator;
     const float quiet = TUNING(EQUATOR_QUIET_GLOW);
     const float brightness = quiet + (TUNING(EQUATOR_SOUND_GLOW) - quiet) * equator->volume;
@@ -1269,7 +1314,8 @@ static void render_equator(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     }
 }
 
-static void tick_spectral_rings(const uint8_t bands[AUDIO_BANDS], uint8_t idle_speed, uint8_t sound_speed)
+static void tick_spectral_rings(const uint8_t bands[AUDIO_BANDS], uint8_t idle_speed, uint8_t sound_speed,
+                                float frame_ticks)
 {
     const float idle[GRAPH_RINGS] = {TUNING(SPECTRAL_RINGS_BASS_ROTATION), TUNING(SPECTRAL_RINGS_MID_ROTATION),
                                     TUNING(SPECTRAL_RINGS_TREBLE_ROTATION)};
@@ -1280,9 +1326,9 @@ static void tick_spectral_rings(const uint8_t bands[AUDIO_BANDS], uint8_t idle_s
         spectral_ring_t *state = &effect.spectral_rings[ring];
         const float input = clamp((bands[ring] / 255.0f - gate) * gain[ring] / (1.0f - gate));
         const float response = input > state->level ? TUNING(SPECTRAL_RINGS_ATTACK) : TUNING(SPECTRAL_RINGS_RELEASE);
-        state->level += (input - state->level) * response;
+        state->level += (input - state->level) * (1.0f - powf(1.0f - response, frame_ticks));
         const float speed = idle_speed + ((float)sound_speed - idle_speed) * state->level;
-        state->phase += (idle[ring] + TUNING(SPECTRAL_RINGS_SOUND_ROTATION) * state->level) * speed / 100.0f;
+        state->phase += (idle[ring] + TUNING(SPECTRAL_RINGS_SOUND_ROTATION) * state->level) * speed * frame_ticks / 100.0f;
         if (state->phase >= 6.2831853f) {
             state->phase -= 6.2831853f;
         }
@@ -1297,39 +1343,167 @@ static bool spectral_ring_is_inner(unsigned ring, unsigned pixel)
     return pixel >= first[ring] && pixel <= last[ring];
 }
 
-static ws2815_pixel_t spectral_ring_pattern(float angle, float brightness, ws2815_pixel_t core, ws2815_pixel_t tail)
+enum {
+    SPECTRAL_ANGLE_STEPS = 65536,
+    SPECTRAL_PATTERN_SAMPLES = 128,
+    SPECTRAL_SAMPLE_STEP = SPECTRAL_ANGLE_STEPS / SPECTRAL_PATTERN_SAMPLES,
+    SPECTRAL_SHAPE_SCALE = 4096,
+    SPECTRAL_COLOR_SCALE = 256,
+};
+
+typedef struct {
+    uint16_t crest, trail;
+} spectral_shape_t;
+
+typedef struct {
+    unsigned red, green, blue;
+} spectral_color_t;
+
+static const spectral_shape_t *spectral_pattern_samples(float sharpness)
 {
-    const float wave = (unsigned)TUNING(SPECTRAL_RINGS_LOBES) * angle;
-    const float crest = 0.5f + 0.5f * cosf(wave);
-    const float body = brightness * crest * (1.0f - TUNING(SPECTRAL_RINGS_SHARPNESS) * (1.0f - crest));
-    const float shifted = 0.5f + 0.5f * cosf(wave - 1.15f);
-    const float trail = brightness * TUNING(SPECTRAL_RINGS_TRAIL_GLOW) * shifted * shifted * shifted;
-    return (ws2815_pixel_t){fminf(255.0f, core.red * body + tail.red * trail),
-                           fminf(255.0f, core.green * body + tail.green * trail),
-                           fminf(255.0f, core.blue * body + tail.blue * trail)};
+    static spectral_shape_t samples[SPECTRAL_PATTERN_SAMPLES + 1];
+    static float cached_sharpness = -1.0f;
+    if (cached_sharpness != sharpness) {
+        for (unsigned i = 0; i < SPECTRAL_PATTERN_SAMPLES; ++i) {
+            const float angle = i * (6.2831853f / SPECTRAL_PATTERN_SAMPLES);
+            const float crest = 0.5f + 0.5f * cosf(angle);
+            const float body = crest * (1.0f - sharpness * (1.0f - crest));
+            const float shifted = 0.5f + 0.5f * cosf(angle - 1.15f);
+            const float trail = shifted * shifted * shifted;
+            samples[i] = (spectral_shape_t){body * SPECTRAL_SHAPE_SCALE + 0.5f,
+                                           trail * SPECTRAL_SHAPE_SCALE + 0.5f};
+        }
+        samples[SPECTRAL_PATTERN_SAMPLES] = samples[0];
+        cached_sharpness = sharpness;
+    }
+    return samples;
+}
+
+static spectral_color_t spectral_color(ws2815_pixel_t color, float brightness)
+{
+    const float scale = brightness * SPECTRAL_COLOR_SCALE;
+    // The installed strips swap red and green relative to the driver.
+    return (spectral_color_t){color.green * scale + 0.5f, color.red * scale + 0.5f, color.blue * scale + 0.5f};
+}
+
+static uint8_t spectral_channel(unsigned value)
+{
+    value /= SPECTRAL_SHAPE_SCALE * SPECTRAL_COLOR_SCALE;
+    return value > UINT8_MAX ? UINT8_MAX : value;
+}
+
+static ws2815_pixel_t spectral_ring_pattern(const spectral_shape_t *samples, uint16_t wave,
+                                           spectral_color_t core, spectral_color_t tail)
+{
+    const unsigned index = wave / SPECTRAL_SAMPLE_STEP;
+    const unsigned after = wave % SPECTRAL_SAMPLE_STEP;
+    const unsigned before = SPECTRAL_SAMPLE_STEP - after;
+    const spectral_shape_t a = samples[index];
+    const spectral_shape_t b = samples[index + 1];
+    const unsigned body = (a.crest * before + b.crest * after + SPECTRAL_SAMPLE_STEP / 2) / SPECTRAL_SAMPLE_STEP;
+    const unsigned trail = (a.trail * before + b.trail * after + SPECTRAL_SAMPLE_STEP / 2) / SPECTRAL_SAMPLE_STEP;
+    return (ws2815_pixel_t){spectral_channel(core.red * body + tail.red * trail),
+                           spectral_channel(core.green * body + tail.green * trail),
+                           spectral_channel(core.blue * body + tail.blue * trail)};
 }
 
 static void render_spectral_rings(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
 {
     static const float hues[GRAPH_RINGS] = {29.0f, 176.0f, 276.0f};
+    const spectral_shape_t *samples = spectral_pattern_samples(TUNING(SPECTRAL_RINGS_SHARPNESS));
+    const int lobes = (int)TUNING(SPECTRAL_RINGS_LOBES);
+    const float angle_scale = SPECTRAL_ANGLE_STEPS / 6.2831853f;
     for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
         const spectral_ring_t *state = &effect.spectral_rings[ring];
         const float quiet = TUNING(SPECTRAL_RINGS_QUIET_GLOW);
         const float brightness = quiet + (TUNING(SPECTRAL_RINGS_SOUND_GLOW) - quiet) * state->level;
-        const ws2815_pixel_t core = hue_color(hues[ring], 0.90f);
-        const ws2815_pixel_t tail = hue_color(hues[ring] + TUNING(SPECTRAL_RINGS_HUE_SHIFT), 0.85f);
+        const spectral_color_t core = spectral_color(hue_color(hues[ring], 0.90f), brightness);
+        const spectral_color_t tail = spectral_color(hue_color(hues[ring] + TUNING(SPECTRAL_RINGS_HUE_SHIFT), 0.85f),
+                                                    brightness * TUNING(SPECTRAL_RINGS_TRAIL_GLOW));
+        const int phase = (int)(state->phase * angle_scale + 0.5f);
+        const int ring_offset = (int)(0.6f * ring * angle_scale + 0.5f);
         for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
-            const float angle = RING_ANGLES[ring][pixel] * (6.2831853f / 65536.0f) + 0.6f * ring;
-            const float offset = spectral_ring_is_inner(ring, pixel) ? state->phase : -state->phase;
-            ws2815_pixel_t color = spectral_ring_pattern(angle + offset, brightness, core, tail);
+            const int angle = RING_ANGLES[ring][pixel] + ring_offset;
+            const int offset = spectral_ring_is_inner(ring, pixel) ? phase : -phase;
+            ws2815_pixel_t color = spectral_ring_pattern(samples, (angle + offset) * lobes, core, tail);
             if (ring == 2 && pixel == 97) {
                 // One wired address illuminates both LEDs. Use the brighter of the two passes.
-                const ws2815_pixel_t inner = spectral_ring_pattern(angle + state->phase, brightness, core, tail);
+                const ws2815_pixel_t inner = spectral_ring_pattern(samples, (angle + phase) * lobes, core, tail);
                 if (inner.red + inner.green + inner.blue > color.red + color.green + color.blue) {
                     color = inner;
                 }
             }
-            light(frame, (graph_pixel_t){ring, pixel}, color.red, color.green, color.blue);
+            frame[ring][pixel] = color;
+        }
+    }
+}
+
+static void tick_plane_sweep(uint8_t idle_speed, uint8_t sound_speed, float frame_ticks)
+{
+    const float step = 0.0005f * frame_ticks;
+    effect.phase = effect.phase >= 1.0f ? 0.0f :
+        fminf(1.0f, effect.phase + step * idle_speed / TUNING(PLANE_IDLE_SECONDS));
+    const float shot_step = step * sound_speed / TUNING(PLANE_SHOT_SECONDS);
+    for (unsigned i = 0; i < PLANE_SHOTS; ++i) {
+        plane_shot_t *shot = &effect.plane_shots[i];
+        if (shot->active) {
+            if (shot->progress >= 1.0f) {
+                shot->active = false;
+            } else {
+                shot->progress = fminf(1.0f, shot->progress + shot_step);
+            }
+        }
+    }
+}
+
+static uint8_t add_plane_channel(unsigned current, unsigned center, unsigned edge,
+                                 unsigned peak, unsigned tail, unsigned intensity)
+{
+    const unsigned value = current + (center * peak + edge * tail) * intensity / (255 * 255);
+    return value > 255 ? 255 : value;
+}
+
+static void add_plane_band(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS], int height, unsigned width,
+                           ws2815_pixel_t center, ws2815_pixel_t edge, unsigned intensity)
+{
+    const unsigned core = width / 4;
+    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            const unsigned distance = abs(RING_HEIGHTS[ring][pixel] - height);
+            if (distance >= width) {
+                continue;
+            }
+            const unsigned t = distance <= core ? 255 : (width - distance) * 255 / (width - core);
+            const unsigned glow = t * t * (765 - 2 * t) / (255 * 255);
+            const unsigned peak = glow * glow / 255;
+            const unsigned tail = glow - peak;
+            ws2815_pixel_t *color = &frame[ring][pixel];
+            // Match the installed strips' red and green channel order.
+            color->red = add_plane_channel(color->red, center.green, edge.green, peak, tail, intensity);
+            color->green = add_plane_channel(color->green, center.red, edge.red, peak, tail, intensity);
+            color->blue = add_plane_channel(color->blue, center.blue, edge.blue, peak, tail, intensity);
+        }
+    }
+}
+
+static void render_plane_sweep(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    const float travel = TUNING(PLANE_TRAVEL) * OUTER_RADIUS;
+    const unsigned width = lroundf(TUNING(PLANE_HALF_WIDTH) * OUTER_RADIUS);
+    const unsigned idle_intensity = lroundf(255 * TUNING(PLANE_IDLE_GLOW));
+    const ws2815_pixel_t idle_color = hue_color(TUNING(PLANE_IDLE_HUE), 0.90f);
+    if (idle_intensity > 0) {
+        add_plane_band(frame, lroundf((2.0f * effect.phase - 1.0f) * travel),
+                       width, idle_color, idle_color, idle_intensity);
+    }
+
+    const ws2815_pixel_t white = {255, 255, 255};
+    const ws2815_pixel_t edge = hue_color(TUNING(PLANE_EDGE_HUE), 0.90f);
+    for (unsigned i = 0; i < PLANE_SHOTS; ++i) {
+        const plane_shot_t shot = effect.plane_shots[i];
+        if (shot.active) {
+            const int height = lroundf((2.0f * shot.progress * shot.progress - 1.0f) * travel);
+            add_plane_band(frame, height, width, white, edge, 255);
         }
     }
 }
@@ -1399,10 +1573,15 @@ void graph_effect_accent(uint8_t strength)
         break;
     case GRAPH_SPECTRAL_RINGS:
         break;
+    case GRAPH_PLANE_SWEEP:
+        effect.plane_shots[effect.next_plane_shot] = (plane_shot_t){.active = true};
+        effect.next_plane_shot = (effect.next_plane_shot + 1) % PLANE_SHOTS;
+        break;
     }
 }
 
-void graph_effect_tick(uint8_t sound, const uint8_t bands[AUDIO_BANDS], uint8_t idle_speed, uint8_t sound_speed)
+void graph_effect_tick(uint8_t sound, const uint8_t bands[AUDIO_BANDS], uint8_t idle_speed, uint8_t sound_speed,
+                       float frame_ticks)
 {
     ++effect.frame;
     effect.sound += (sound / 255.0f - effect.sound) * 0.095f;
@@ -1489,7 +1668,10 @@ void graph_effect_tick(uint8_t sound, const uint8_t bands[AUDIO_BANDS], uint8_t 
         tick_equator(sound);
         break;
     case GRAPH_SPECTRAL_RINGS:
-        tick_spectral_rings(bands, idle_speed, sound_speed);
+        tick_spectral_rings(bands, idle_speed, sound_speed, frame_ticks);
+        break;
+    case GRAPH_PLANE_SWEEP:
+        tick_plane_sweep(idle_speed, sound_speed, frame_ticks);
         break;
     }
 }
@@ -1515,5 +1697,6 @@ void graph_effect_render(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     case GRAPH_PENDULUM: render_pendulum(frame); break;
     case GRAPH_EQUATOR: render_equator(frame); break;
     case GRAPH_SPECTRAL_RINGS: render_spectral_rings(frame); break;
+    case GRAPH_PLANE_SWEEP: render_plane_sweep(frame); break;
     }
 }

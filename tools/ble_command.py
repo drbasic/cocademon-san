@@ -12,6 +12,7 @@ POINT_MAP_UUID = "be235a81-9a8d-4af3-b38a-6458817f0003"
 MICROPHONE_UUID = "be235a81-9a8d-4af3-b38a-6458817f0004"
 SENSITIVITY_UUID = "be235a81-9a8d-4af3-b38a-6458817f0005"
 VOICE_UUID = "be235a81-9a8d-4af3-b38a-6458817f0006"
+FRAME_STATS_UUID = "be235a81-9a8d-4af3-b38a-6458817f0021"
 SENSITIVITY_STEPS = {"mic-up": b"+", "mic-down": b"-"}
 
 
@@ -25,6 +26,26 @@ async def send(payload: bytes | None, description: str) -> None:
         raise SystemExit("Cocademon-BLE не найден")
 
     async with BleakClient(device, timeout=15) as client:
+        if description == "fps":
+            first = await client.read_gatt_char(FRAME_STATS_UUID)
+            await asyncio.sleep(3)
+            last = await client.read_gatt_char(FRAME_STATS_UUID)
+            if len(first) != len(last) or len(last) not in (20, 32):
+                raise SystemExit("Неизвестный формат счётчиков кадров")
+            packet = struct.Struct("<" + "I" * (len(last) // 4))
+            elapsed_us, frames, overlapped, preparation_us, transmit_us, *render = (
+                (end - start) % (1 << 32) for start, end in zip(packet.unpack(first), packet.unpack(last))
+            )
+            print(f"{frames * 1_000_000 / elapsed_us:.1f} кадр/с, "
+                  f"подготовка началась во время вывода предыдущего кадра: {overlapped} из {frames}")
+            if frames:
+                print(f"Среднее время кадра: подготовка {preparation_us / frames / 1000:.2f} мс, "
+                      f"вывод {transmit_us / frames / 1000:.2f} мс")
+            if render and render[0]:
+                samples, render_us, overlap = render
+                print(f"Отрисовка состояния эффекта: {render_us / samples / 1000:.2f} мс, "
+                      f"началась во время вывода для {overlap} из {samples} состояний")
+            return
         if description == "sensitivity" or description in SENSITIVITY_STEPS:
             if payload is not None:
                 await client.write_gatt_char(COMMAND_UUID, payload, response=True)
@@ -93,6 +114,7 @@ if __name__ == "__main__":
     commands.add_parser("y", help="Запустить эффект «Маятник»")
     commands.add_parser("q", help="Запустить эффект «Экватор»")
     commands.add_parser("S", help="Запустить эффект «Спектральные кольца»")
+    commands.add_parser("H", help="Запустить эффект «Сечение сферы»")
     commands.add_parser("k", help="Перезапустить оценку фонового шума")
     commands.add_parser("mic", help="Прочитать уровень INMP441 и порог хлопка")
     commands.add_parser("mic-voice", help="Прочитать уровень, порог и счётчик голосовой активности")
@@ -100,12 +122,13 @@ if __name__ == "__main__":
     commands.add_parser("mic-down", help="Уменьшить чувствительность на одну ступень")
     commands.add_parser("sensitivity", help="Прочитать текущую ступень чувствительности")
     commands.add_parser("points", help="Считать адреса всех точек ручного режима")
+    commands.add_parser("fps", help="Измерить частоту завершённых кадров эффекта за три секунды")
     led = commands.add_parser("led", help="Задать цвет одного светодиода")
     led.add_argument("ring", type=int, choices=(1, 2, 3))
     led.add_argument("pixel", type=int, metavar="LED")
     led.add_argument("color", type=rgb, metavar="RRGGBB")
     args = parser.parse_args()
-    if args.command in ("points", "mic", "mic-voice", "sensitivity"):
+    if args.command in ("points", "mic", "mic-voice", "sensitivity", "fps"):
         payload = None
         description = args.command
     elif args.command in SENSITIVITY_STEPS:

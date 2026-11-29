@@ -14,7 +14,7 @@ CONFIG_UUID = "be235a81-9a8d-4af3-b38a-6458817f0007"
 DEFAULT_FILE = Path(__file__).resolve().parent.parent / "effects.json"
 TUNING_CATALOG = DEFAULT_FILE.parent / "src" / "effect_tuning.def"
 VERSION = 1
-EFFECTS = "arofegdustznjiyqS"
+EFFECTS = "arofegdustznjiyqSH"
 SUPPORTED_EFFECT_ORDERS = tuple(EFFECTS[:count] for count in range(15, len(EFFECTS) + 1))
 PARAMETERS = {
     "idle_brightness": (0, 200),
@@ -27,7 +27,8 @@ PARAMETERS = {
     "blue": (0, 200),
 }
 RECORD_SIZE = 1 + len(PARAMETERS)
-TUNING_UUIDS = {effect: f"be235a81-9a8d-4af3-b38a-6458817f{0x10 + index:04x}"
+# The frame statistics characteristic occupies 0x21.
+TUNING_UUIDS = {effect: f"be235a81-9a8d-4af3-b38a-6458817f{0x10 + index + (index >= 17):04x}"
                 for index, effect in enumerate(EFFECTS)}
 TUNING_FORMAT = struct.Struct("<BH16f")
 
