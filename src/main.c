@@ -14,8 +14,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "nvs_flash.h"
 #include "audio_pulse.h"
+#include "audio_spectrum.h"
 #include "ble.h"
+#include "effect_config.h"
 #include "fire_effect.h"
 #include "graph_effect.h"
 #include "orbit_effect.h"
@@ -84,6 +87,12 @@ typedef enum {
     DISPLAY_POLES,
     DISPLAY_BREATH,
     DISPLAY_SPARKS,
+    DISPLAY_WEAVE,
+    DISPLAY_ECLIPSE,
+    DISPLAY_CONSTELLATIONS,
+    DISPLAY_COMPASS,
+    DISPLAY_IMPRINT,
+    DISPLAY_PENDULUM,
 } display_mode_t;
 
 typedef struct {
@@ -100,22 +109,37 @@ typedef struct {
     int32_t max;
 } audio_stats_t;
 
+typedef struct {
+    uint8_t level;
+    uint8_t voice;
+    uint8_t sustained_voice;
+    uint8_t bands[AUDIO_BANDS];
+} audio_features_t;
+
+typedef struct {
+    unsigned red;
+    unsigned green;
+    unsigned blue;
+} effect_output_t;
+
 static const char *const TAG = "cocademon";
 static const char COMMAND_HELP[] =
     "Effects: a = aurora, r = tilted ring, o = orbits, f = fire, e = echo, g = faces, "
-    "d = poles, u = breath, s = sparks. "
+    "d = poles, u = breath, s = sparks, t = weave, z = eclipse, n = constellations, "
+    "j = spectrum, i = imprint, y = pendulum. "
     "Controls: c = calibration, w = running pixel, v = manual pixel, h = height sweep, "
-    "m = sound sweep, p = pause, b = power test, k = clap background, x = stop, ? = help";
+    "m = sound sweep, p = pause, b = power test, k = clap background, + and - = mic sensitivity, x = stop, ? = help";
 static QueueHandle_t audio_pulses;
 static QueueHandle_t audio_levels;
-static const float MIC_SENSITIVITY[] = {0.55f, 0.75f, 1.0f, 1.4f, 1.9f};
+static const float MIC_SENSITIVITY[] = {0.55f, 0.90f, 1.0f, 1.4f, 1.9f, 2.6f, 3.6f};
 static atomic_uint mic_sensitivity_index = 1;
 static atomic_bool recalibrate_clap = true;
 static const display_mode_t EFFECTS[] = {
     DISPLAY_AURORA, DISPLAY_TILTED_RING, DISPLAY_ORBITS, DISPLAY_FIRE,
     DISPLAY_ECHO, DISPLAY_FACES, DISPLAY_POLES, DISPLAY_BREATH, DISPLAY_SPARKS,
+    DISPLAY_WEAVE, DISPLAY_ECLIPSE, DISPLAY_CONSTELLATIONS, DISPLAY_COMPASS, DISPLAY_IMPRINT, DISPLAY_PENDULUM,
 };
-static const char EFFECT_COMMANDS[] = "arofegdus";
+static const char EFFECT_COMMANDS[] = EFFECT_CONFIG_COMMANDS;
 enum { EFFECT_COUNT = sizeof(EFFECTS) / sizeof(EFFECTS[0]),
        MIC_SENSITIVITY_COUNT = sizeof(MIC_SENSITIVITY) / sizeof(MIC_SENSITIVITY[0]) };
 _Static_assert(sizeof(EFFECT_COMMANDS) - 1 == EFFECT_COUNT, "Each effect needs one command");
@@ -137,6 +161,20 @@ static uint16_t microphone_level(float rms)
     return (uint16_t)(65535.0f * fminf(1.0f, rms) + 0.5f);
 }
 
+static void adjust_mic_sensitivity(bool increase)
+{
+    const unsigned current = atomic_load(&mic_sensitivity_index);
+    unsigned next = current;
+    if (increase && current + 1 < MIC_SENSITIVITY_COUNT) {
+        ++next;
+    } else if (!increase && current > 0) {
+        --next;
+    }
+    atomic_store(&mic_sensitivity_index, next);
+    ble_report_sensitivity(next + 1, MIC_SENSITIVITY_COUNT);
+    ESP_LOGI(TAG, "Microphone sensitivity %u/%u", next + 1, MIC_SENSITIVITY_COUNT);
+}
+
 static void microphone_task(void *argument)
 {
     i2s_chan_handle_t rx = argument;
@@ -144,8 +182,10 @@ static void microphone_task(void *argument)
     unsigned sample_count = 0;
     audio_stats_t stats[2];
     audio_pulse_detector_t pulse = {0};
+    static audio_spectrum_t spectrum;
     float envelope = 0.0f;
     uint8_t clap_count = 0;
+    uint8_t voice_count = 0;
 
     for (size_t i = 0; i < 2; ++i) {
         stats[i] = (audio_stats_t){.min = INT32_MAX, .max = INT32_MIN};
@@ -184,16 +224,32 @@ static void microphone_task(void *argument)
             const float rms = sqrtf(fmaxf(0.0f, mean_square - mean * mean));
             const int64_t now = esp_timer_get_time();
             const float sensitivity = MIC_SENSITIVITY[atomic_load(&mic_sensitivity_index)];
+            const float continuous_sensitivity = fminf(sensitivity, 1.9f);
             if (atomic_exchange(&recalibrate_clap, false)) {
                 audio_pulse_reset(&pulse, now);
+                audio_spectrum_reset(&spectrum);
                 envelope = 0.0f;
-                const uint8_t quiet = 0;
+                const audio_features_t quiet = {0};
                 xQueueOverwrite(audio_levels, &quiet);
                 xQueueReset(audio_pulses);
             }
             const bool calibrating = now < pulse.calibration_until;
-            const audio_pulse_event_t event = audio_pulse_update(&pulse, rms, sensitivity, now);
-            if (event.brightness > 0) {
+            audio_pulse_event_t event = audio_pulse_update(&pulse, rms, sensitivity, now);
+            audio_features_t features = {0};
+            audio_spectrum_measurement_t signal = {0};
+            if (now >= pulse.warm_until) {
+                signal = audio_spectrum_update(&spectrum, samples + 1, frames, sensitivity, now,
+                                               calibrating, features.bands);
+            }
+            event.voice = signal.accent;
+            if (event.voice > 0) {
+                ++voice_count;
+            }
+            features.voice = signal.response;
+            features.sustained_voice = signal.sustained ? signal.response : 0;
+            ble_report_voice(signal.raw, signal.edge, signal.edge_gate, signal.spectral_peak,
+                             features.voice, voice_count);
+            if (event.brightness > 0 || event.voice > 0) {
                 if (event.clap) {
                     ++clap_count;
                 }
@@ -203,12 +259,12 @@ static void microphone_task(void *argument)
                                   microphone_level(pulse.clap_threshold), calibrating, clap_count);
             if (!calibrating) {
                 const float floor = fmaxf(0.0015f, pulse.noise_floor);
-                const float excess = (rms / floor - 1.0f) * sensitivity;
+                const float excess = (rms / floor - 1.0f) * continuous_sensitivity;
                 const float target = fminf(1.0f, fmaxf(0.0f, (excess - 0.35f) / 3.5f));
                 const float rate = target > envelope ? 0.42f : 0.035f;
                 envelope += rate * (target - envelope);
-                const uint8_t level = (uint8_t)(255.0f * envelope);
-                xQueueOverwrite(audio_levels, &level);
+                features.level = (uint8_t)(255.0f * envelope);
+                xQueueOverwrite(audio_levels, &features);
             }
         }
         if (sample_count >= SAMPLE_RATE_HZ) {
@@ -230,7 +286,7 @@ static void microphone_task(void *argument)
 static void start_microphone(void)
 {
     audio_pulses = xQueueCreate(1, sizeof(audio_pulse_event_t));
-    audio_levels = xQueueCreate(1, sizeof(uint8_t));
+    audio_levels = xQueueCreate(1, sizeof(audio_features_t));
     ESP_ERROR_CHECK(audio_pulses == NULL || audio_levels == NULL ? ESP_ERR_NO_MEM : ESP_OK);
     i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     channel.dma_frame_num = AUDIO_BLOCK_FRAMES;
@@ -366,9 +422,53 @@ static unsigned effect_ring_load(const ws2815_pixel_t pixels[STRIP_PIXELS], unsi
     return load;
 }
 
-static void show_effect_frame(ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS])
+static unsigned blend_percent(unsigned idle, unsigned sound, uint8_t level)
+{
+    return (idle * (255 - level) + sound * level + 127) / 255;
+}
+
+static effect_output_t effect_output(const effect_config_t *config, uint8_t level)
+{
+    const unsigned brightness = blend_percent(config->idle_brightness, config->sound_brightness, level);
+    // The installed rings exchange red and green with the driver's current channel order.
+    return (effect_output_t){brightness * config->green, brightness * config->red, brightness * config->blue};
+}
+
+static uint8_t scale_channel(uint8_t channel, unsigned gain)
+{
+    const unsigned value = (channel * gain + 5000) / 10000;
+    return value > UINT8_MAX ? UINT8_MAX : value;
+}
+
+static uint8_t effect_accent_strength(uint8_t strength, const effect_config_t *config)
+{
+    const unsigned scaled = (strength * config->accent + 50) / 100;
+    return scaled > 64 ? 64 : scaled;
+}
+
+static uint8_t effect_sound_level(display_mode_t mode, const audio_features_t *audio)
+{
+    if (mode == DISPLAY_AURORA) {
+        return audio->sustained_voice;
+    }
+    return mode == DISPLAY_BREATH ? audio->voice : audio->level;
+}
+
+static void show_effect_frame(ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS], bool smooth_rays,
+                              const effect_output_t *output)
 {
     static unsigned previous_load[STRIP_COUNT];
+    graph_join_frame(pixels, smooth_rays);
+    if (output->red != 10000 || output->green != 10000 || output->blue != 10000) {
+        for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
+            for (unsigned i = 0; i < STRIP_PIXELS; ++i) {
+                ws2815_pixel_t *pixel = &pixels[ring][i];
+                pixel->red = scale_channel(pixel->red, output->red);
+                pixel->green = scale_channel(pixel->green, output->green);
+                pixel->blue = scale_channel(pixel->blue, output->blue);
+            }
+        }
+    }
     unsigned load[STRIP_COUNT];
     unsigned total = 0;
     for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
@@ -398,7 +498,7 @@ static void show_effect_frame(ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS])
     memcpy(previous_load, load, sizeof(load));
 }
 
-static void show_fire(const fire_effect_t *fire, const bool enabled[STRIP_COUNT])
+static void show_fire(const fire_effect_t *fire, const bool enabled[STRIP_COUNT], const effect_output_t *output)
 {
     static ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS];
     for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
@@ -408,28 +508,31 @@ static void show_fire(const fire_effect_t *fire, const bool enabled[STRIP_COUNT]
             pixels[ring][pixel] = fire_color(heat);
         }
     }
-    show_effect_frame(pixels);
+    show_effect_frame(pixels, true, output);
 }
 
 static bool is_effect(display_mode_t mode)
 {
-    return mode >= DISPLAY_FIRE && mode <= DISPLAY_SPARKS;
+    return mode >= DISPLAY_FIRE && mode <= DISPLAY_PENDULUM;
 }
 
 static bool is_graph_effect(display_mode_t mode)
 {
-    return mode >= DISPLAY_ECHO && mode <= DISPLAY_SPARKS;
+    return mode >= DISPLAY_ECHO && mode <= DISPLAY_PENDULUM;
 }
 
-static void show_graph_effect(void)
+static void show_graph_effect(display_mode_t mode, const effect_output_t *output)
 {
     static ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS];
     graph_effect_render(pixels);
-    show_effect_frame(pixels);
+    const bool smooth_rays = mode == DISPLAY_POLES || mode == DISPLAY_BREATH ||
+                             mode == DISPLAY_ECLIPSE || mode == DISPLAY_COMPASS || mode == DISPLAY_IMPRINT;
+    show_effect_frame(pixels, smooth_rays, output);
 }
 
 static void show_spatial_effect(display_mode_t mode, const aurora_effect_t *aurora,
-                                const tilted_ring_effect_t *tilted, const bool enabled[STRIP_COUNT])
+                                const tilted_ring_effect_t *tilted, const bool enabled[STRIP_COUNT],
+                                const effect_output_t *output)
 {
     static ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS];
     for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
@@ -441,7 +544,7 @@ static void show_spatial_effect(display_mode_t mode, const aurora_effect_t *auro
             tilted_ring_render(tilted, ring, pixels[ring], STRIP_PIXELS);
         }
     }
-    show_effect_frame(pixels);
+    show_effect_frame(pixels, true, output);
 }
 
 static display_mode_t start_effect(unsigned index, aurora_effect_t *aurora, tilted_ring_effect_t *tilted,
@@ -461,6 +564,12 @@ static display_mode_t start_effect(unsigned index, aurora_effect_t *aurora, tilt
             [DISPLAY_POLES - DISPLAY_ECHO] = GRAPH_POLES,
             [DISPLAY_BREATH - DISPLAY_ECHO] = GRAPH_BREATH,
             [DISPLAY_SPARKS - DISPLAY_ECHO] = GRAPH_SPARKS,
+            [DISPLAY_WEAVE - DISPLAY_ECHO] = GRAPH_WEAVE,
+            [DISPLAY_ECLIPSE - DISPLAY_ECHO] = GRAPH_ECLIPSE,
+            [DISPLAY_CONSTELLATIONS - DISPLAY_ECHO] = GRAPH_CONSTELLATIONS,
+            [DISPLAY_COMPASS - DISPLAY_ECHO] = GRAPH_COMPASS,
+            [DISPLAY_IMPRINT - DISPLAY_ECHO] = GRAPH_IMPRINT,
+            [DISPLAY_PENDULUM - DISPLAY_ECHO] = GRAPH_PENDULUM,
         };
         graph_effect_reset(graph_kinds[mode - DISPLAY_ECHO], esp_random());
     } else {
@@ -473,48 +582,34 @@ static display_mode_t start_effect(unsigned index, aurora_effect_t *aurora, tilt
     return mode;
 }
 
-static ws2815_pixel_t orbit_pixel(unsigned ring, orbit_light_t light, unsigned other_ring, orbit_light_t other)
+static ws2815_pixel_t orbit_pixel(unsigned ring, orbit_light_t light)
 {
     static const ws2815_pixel_t colors[STRIP_COUNT] = {
         {.red = 8, .green = 69, .blue = 81},
         {.red = 85, .green = 35, .blue = 4},
         {.red = 66, .green = 13, .blue = 83},
     };
-    const ws2815_pixel_t first = colors[ring];
-    const ws2815_pixel_t second = colors[other_ring];
-    const unsigned total = light.trail + other.trail;
-    const unsigned scale = total > 255 ? total : 255;
-    const unsigned white = (light.white > other.white ? light.white : other.white) * 61 / 255;
+    const ws2815_pixel_t color = colors[ring];
+    const unsigned white = light.white * 61 / 255;
     // Compensate for the installed rings' red and green channel order.
     return (ws2815_pixel_t){
-        .red = (uint8_t)((first.green * light.trail + second.green * other.trail) / scale + white),
-        .green = (uint8_t)((first.red * light.trail + second.red * other.trail) / scale + white),
-        .blue = (uint8_t)((first.blue * light.trail + second.blue * other.trail) / scale + white),
+        .red = (uint8_t)(color.green * light.trail / 255 + white),
+        .green = (uint8_t)(color.red * light.trail / 255 + white),
+        .blue = (uint8_t)(color.blue * light.trail / 255 + white),
     };
 }
 
-static void show_orbits(const orbit_effect_t *orbits, const bool enabled[STRIP_COUNT])
+static void show_orbits(const orbit_effect_t *orbits, const bool enabled[STRIP_COUNT], const effect_output_t *output)
 {
     static ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS];
     for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
         for (unsigned pixel = 0; pixel < STRIP_PIXELS; ++pixel) {
             const orbit_light_t light = enabled[ring] ? orbit_sample(orbits, ring, RING_ANGLES[ring][pixel])
                                                      : (orbit_light_t){0};
-            pixels[ring][pixel] = orbit_pixel(ring, light, ring, (orbit_light_t){0});
+            pixels[ring][pixel] = orbit_pixel(ring, light);
         }
     }
-    for (unsigned i = 0; i < ORBIT_CROSSINGS; ++i) {
-        const orbit_junction_t c = ORBIT_JUNCTIONS[i];
-        const orbit_light_t first = enabled[c.shared_ring] ? orbit_sample(orbits, c.shared_ring, c.shared_angle)
-                                                          : (orbit_light_t){0};
-        const orbit_light_t second = enabled[c.other_ring] ? orbit_sample(orbits, c.other_ring, c.other_angle)
-                                                          : (orbit_light_t){0};
-        pixels[c.shared_ring][c.shared_pixel] = orbit_pixel(c.shared_ring, first, c.other_ring, second);
-        if (c.other_pixel != ORBIT_NO_PIXEL) {
-            pixels[c.other_ring][c.other_pixel] = (ws2815_pixel_t){0};
-        }
-    }
-    show_effect_frame(pixels);
+    show_effect_frame(pixels, true, output);
 }
 
 static int64_t show_calibration_frame(unsigned frame)
@@ -615,6 +710,7 @@ void app_main(void)
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
     usb_serial_jtag_vfs_use_driver();
     start_microphone();
+    ble_report_sensitivity(atomic_load(&mic_sensitivity_index) + 1, MIC_SENSITIVITY_COUNT);
 
     bool enabled[STRIP_COUNT] = {true, true, true};
     bool paused = false;
@@ -624,19 +720,25 @@ void app_main(void)
     tilted_ring_effect_t tilted;
     orbit_effect_t orbits;
     ESP_ERROR_CHECK(ws2815_init(STRIP_PINS, STRIP_COUNT, STRIP_PIXELS));
+    ESP_ERROR_CHECK(nvs_flash_init());
+    effect_config_load();
+    effect_config_t config;
+    unsigned last_effect_revision = effect_config_get(0, &config);
+    const effect_output_t boot_output = effect_output(&config, 0);
     aurora_reset(&aurora);
-    show_spatial_effect(DISPLAY_AURORA, &aurora, &tilted, enabled);
+    show_spatial_effect(DISPLAY_AURORA, &aurora, &tilted, enabled, &boot_output);
     ESP_LOGI(TAG, "Aurora effect started at boot");
     ESP_ERROR_CHECK(ota_start());
     ESP_ERROR_CHECK(ble_start(STRIP_COUNT, STRIP_PIXELS));
     ESP_LOGI(TAG, "%s", COMMAND_HELP);
     display_mode_t mode = DISPLAY_AURORA;
     unsigned effect_index = 0;
+    bool aurora_reacting = false;
     unsigned cal_frame = 0;
     int band_height = OUTER_RADIUS;
     bool audio_active = false;
     uint8_t audio_brightness = 0;
-    uint8_t audio_level = 0;
+    audio_features_t audio = {0};
     int64_t audio_armed_at = 0;
     int64_t next_step = 0;
     int64_t white_pulse_end = 0;
@@ -712,6 +814,8 @@ void app_main(void)
             } else if (command == 'k') {
                 atomic_store(&recalibrate_clap, true);
                 ESP_LOGI(TAG, "Restarting automatic microphone calibration");
+            } else if (command == '+' || command == '-') {
+                adjust_mic_sensitivity(command == '+');
             } else if (command == 'v') {
                 mode = DISPLAY_INSPECT;
                 inspect_ring = 0;
@@ -744,6 +848,7 @@ void app_main(void)
                 }
                 effect_index = effect_command - EFFECT_COMMANDS;
                 mode = start_effect(effect_index, &aurora, &tilted, &orbits, &fire, enabled);
+                aurora_reacting = false;
                 paused = false;
                 next_step = now;
             } else if (command == 'p' && (is_effect(mode) || mode == DISPLAY_WAVE ||
@@ -758,18 +863,27 @@ void app_main(void)
                 ESP_LOGI(TAG, "%s", COMMAND_HELP);
             }
         }
-        xQueuePeek(audio_levels, &audio_level, 0);
+        xQueuePeek(audio_levels, &audio, 0);
+        unsigned effect_revision = effect_config_get(effect_index, &config);
         audio_pulse_event_t audio_event;
         const bool has_pulse = xQueueReceive(audio_pulses, &audio_event, 0) == pdTRUE;
-        if (has_pulse && mode == DISPLAY_AURORA && !paused) {
-            aurora_accent(&aurora, audio_event.brightness);
-        } else if (has_pulse && mode == DISPLAY_TILTED_RING && !paused && audio_event.clap) {
-            tilted_ring_accent(&tilted, audio_event.brightness);
-        } else if (has_pulse && mode == DISPLAY_ORBITS && !paused) {
-            orbit_accent(&orbits, audio_event.brightness);
-        } else if (has_pulse && is_graph_effect(mode) && !paused && audio_event.clap) {
-            graph_effect_accent(audio_event.brightness);
-        } else if (has_pulse && mode == DISPLAY_AUDIO_SWEEP && !paused && now >= audio_armed_at) {
+        const uint8_t clap = has_pulse ? effect_accent_strength(audio_event.brightness, &config) : 0;
+        const uint8_t voice = has_pulse ? effect_accent_strength(audio_event.voice, &config) : 0;
+        if (has_pulse && mode == DISPLAY_AURORA && !paused && (clap || voice) &&
+            ((audio_event.clap && audio_event.brightness >= 32) ||
+             (audio.sustained_voice > 0 && voice))) {
+            const uint8_t clap_strength = audio_event.clap && audio_event.brightness >= 32 ? clap : 0;
+            aurora_accent(&aurora, voice > clap_strength ? voice : clap_strength);
+            aurora_reacting = audio.sustained_voice > 0;
+        } else if (has_pulse && mode == DISPLAY_TILTED_RING && !paused && audio_event.clap && clap) {
+            tilted_ring_accent(&tilted, clap);
+        } else if (mode == DISPLAY_ORBITS && !paused && clap) {
+            orbit_accent(&orbits, clap);
+        } else if (has_pulse && is_graph_effect(mode) && !paused &&
+                   ((audio_event.clap && clap) || (mode == DISPLAY_BREATH && voice))) {
+            graph_effect_accent(mode == DISPLAY_BREATH && voice > clap ? voice : clap);
+        } else if (has_pulse && mode == DISPLAY_AUDIO_SWEEP && !paused && now >= audio_armed_at &&
+                   audio_event.brightness > 0) {
             if (!audio_active) {
                 audio_active = true;
                 audio_brightness = audio_event.brightness;
@@ -867,19 +981,13 @@ void app_main(void)
             if (pressed[0] != pressed[1]) {
                 effect_index = (effect_index + (pressed[0] ? EFFECT_COUNT - 1 : 1)) % EFFECT_COUNT;
                 mode = start_effect(effect_index, &aurora, &tilted, &orbits, &fire, enabled);
+                effect_revision = effect_config_get(effect_index, &config);
+                aurora_reacting = false;
                 paused = false;
                 next_step = now;
             }
-            const unsigned sensitivity = atomic_load(&mic_sensitivity_index);
             if (pressed[2] != pressed[3]) {
-                unsigned next = sensitivity;
-                if (pressed[2] && sensitivity > 0) {
-                    --next;
-                } else if (pressed[3] && sensitivity + 1 < MIC_SENSITIVITY_COUNT) {
-                    ++next;
-                }
-                atomic_store(&mic_sensitivity_index, next);
-                ESP_LOGI(TAG, "Microphone sensitivity %u/%u", next + 1, MIC_SENSITIVITY_COUNT);
+                adjust_mic_sensitivity(pressed[3]);
             }
         } else if (diagnostic_animation) {
             for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
@@ -903,20 +1011,34 @@ void app_main(void)
                 next_step = esp_timer_get_time() + frame_length;
             }
         }
+        const uint8_t sound_level = effect_sound_level(mode, &audio);
+        if (effect_revision != last_effect_revision) {
+            last_effect_revision = effect_revision;
+            if (is_effect(mode)) {
+                next_step = now;
+                refresh = true;
+            }
+        }
         if ((diagnostic_animation || is_effect(mode)) &&
             !paused && (mode != DISPLAY_AUDIO_SWEEP || audio_active) && now >= next_step) {
             if (mode == DISPLAY_WAVE) {
                 position = advance_position(position, enabled);
             } else if (mode == DISPLAY_FIRE) {
-                fire_tick(&fire, audio_level);
+                fire_tick(&fire, sound_level);
             } else if (mode == DISPLAY_AURORA) {
-                aurora_tick(&aurora, audio_level);
+                const bool reacting = sound_level > 0;
+                const uint8_t strength = effect_accent_strength(44, &config);
+                if (reacting && !aurora_reacting && strength) {
+                    aurora_accent(&aurora, strength);
+                }
+                aurora_reacting = reacting;
+                aurora_tick(&aurora, sound_level);
             } else if (mode == DISPLAY_TILTED_RING) {
-                tilted_ring_tick(&tilted, audio_level);
+                tilted_ring_tick(&tilted, sound_level);
             } else if (mode == DISPLAY_ORBITS) {
-                orbit_tick(&orbits, audio_level);
+                orbit_tick(&orbits, sound_level);
             } else if (is_graph_effect(mode)) {
-                graph_effect_tick(audio_level);
+                graph_effect_tick(sound_level, audio.bands);
             } else {
                 band_height += mode == DISPLAY_AUDIO_SWEEP ? AUDIO_HEIGHT_STEP : HEIGHT_STEP;
                 if (band_height > OUTER_RADIUS) {
@@ -929,9 +1051,12 @@ void app_main(void)
                     }
                 }
             }
-            next_step = now + WAVE_STEP_US;
+            const unsigned speed = is_effect(mode) ?
+                                   blend_percent(config.idle_speed, config.sound_speed, sound_level) : 100;
+            next_step = now + WAVE_STEP_US * 100 / speed;
             refresh = true;
         }
+        const effect_output_t output = effect_output(&config, sound_level);
         if (refresh && mode == DISPLAY_WAVE) {
             show_wave(position, enabled);
         } else if (refresh && mode == DISPLAY_HEIGHT_SWEEP) {
@@ -939,13 +1064,16 @@ void app_main(void)
         } else if (refresh && mode == DISPLAY_AUDIO_SWEEP && audio_active) {
             show_height_band(band_height, audio_brightness, enabled);
         } else if (refresh && mode == DISPLAY_FIRE) {
-            show_fire(&fire, enabled);
+            show_fire(&fire, enabled, &output);
         } else if (refresh && (mode == DISPLAY_AURORA || mode == DISPLAY_TILTED_RING)) {
-            show_spatial_effect(mode, &aurora, &tilted, enabled);
+            show_spatial_effect(mode, &aurora, &tilted, enabled, &output);
         } else if (refresh && mode == DISPLAY_ORBITS) {
-            show_orbits(&orbits, enabled);
+            show_orbits(&orbits, enabled, &output);
         } else if (refresh && is_graph_effect(mode)) {
-            show_graph_effect();
+            show_graph_effect(mode, &output);
+        }
+        if (mode != DISPLAY_AURORA) {
+            aurora_reacting = false;
         }
         vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
     }

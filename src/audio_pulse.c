@@ -64,7 +64,8 @@ audio_pulse_event_t audio_pulse_update(audio_pulse_detector_t *detector, float r
     track_background(detector, rms, calibrating);
     const float floor = detector->noise_floor;
     const float threshold = fmaxf(0.0015f / sensitivity, floor * (1.0f + 0.60f / sensitivity));
-    detector->clap_threshold = fmaxf(0.036f / sensitivity,
+    const float click_gain = fmaxf(0.5f, 1.0f - 0.50f * fmaxf(0.0f, sensitivity - 1.9f) / 1.7f);
+    detector->clap_threshold = fmaxf(0.036f * click_gain / sensitivity,
                                      detector->background_upper * (1.0f + 0.90f / sensitivity));
     const float previous = detector->recent;
     detector->recent += 0.12f * (rms - detector->recent);
@@ -72,7 +73,8 @@ audio_pulse_event_t audio_pulse_update(audio_pulse_detector_t *detector, float r
         return (audio_pulse_event_t){0};
     }
 
-    if (rms < threshold * 0.72f) {
+    const float release = fmaxf(threshold * 0.72f, floor + 0.30f * (threshold - floor));
+    if (rms < release) {
         detector->above_threshold = false;
     }
     if (!detector->above_threshold && rms >= threshold && now >= detector->rearm_at) {
@@ -90,8 +92,9 @@ audio_pulse_event_t audio_pulse_update(audio_pulse_detector_t *detector, float r
         if (now >= detector->peak_until) {
             detector->peak_until = 0;
             const float excess = fminf(1.0f, (detector->peak / detector->peak_threshold - 1.0f) / 3.0f);
+            const float onset_ratio = 1.25f + 0.40f * fminf(1.0f, 1.9f / sensitivity);
             const bool clap = detector->peak >= detector->peak_clap_threshold &&
-                              detector->peak >= detector->onset_reference * 1.65f;
+                              detector->peak >= detector->onset_reference * onset_ratio;
             return (audio_pulse_event_t){
                 .brightness = (uint8_t)(MIN_BRIGHTNESS + (MAX_BRIGHTNESS - MIN_BRIGHTNESS) * excess),
                 .clap = clap,

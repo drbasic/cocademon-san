@@ -10,6 +10,13 @@ from bleak import BleakClient, BleakScanner
 COMMAND_UUID = "be235a81-9a8d-4af3-b38a-6458817f0002"
 POINT_MAP_UUID = "be235a81-9a8d-4af3-b38a-6458817f0003"
 MICROPHONE_UUID = "be235a81-9a8d-4af3-b38a-6458817f0004"
+SENSITIVITY_UUID = "be235a81-9a8d-4af3-b38a-6458817f0005"
+VOICE_UUID = "be235a81-9a8d-4af3-b38a-6458817f0006"
+SENSITIVITY_STEPS = {"mic-up": b"+", "mic-down": b"-"}
+
+
+def dbfs(level):
+    return f"{20 * math.log10(max(1, level) / 65535):.1f} dBFS"
 
 
 async def send(payload: bytes | None, description: str) -> None:
@@ -18,15 +25,29 @@ async def send(payload: bytes | None, description: str) -> None:
         raise SystemExit("Cocademon-BLE не найден")
 
     async with BleakClient(device, timeout=15) as client:
+        if description == "sensitivity" or description in SENSITIVITY_STEPS:
+            if payload is not None:
+                await client.write_gatt_char(COMMAND_UUID, payload, response=True)
+                await asyncio.sleep(.12)
+            level, levels = await client.read_gatt_char(SENSITIVITY_UUID)
+            print(f"Чувствительность микрофона: {level}/{levels}")
+            return
         if description == "mic":
             data = await client.read_gatt_char(MICROPHONE_UUID)
             rms, background, threshold, calibrating, count = struct.unpack("<HHHBB", data)
 
-            def dbfs(level):
-                return f"{20 * math.log10(max(1, level) / 65535):.1f} dBFS"
-
             print(f"INMP441: {dbfs(rms)}, оценка фона {dbfs(background)}, порог {dbfs(threshold)}")
             print(f"Замер фона: {'идёт' if calibrating else 'завершён'}. Импульсы: {count} (по модулю 256).")
+            return
+        if description == "mic-voice":
+            data = await client.read_gatt_char(VOICE_UUID)
+            if len(data) == 6:
+                rms, threshold, level, count = struct.unpack("<HHBB", data)
+                print(f"Голосовая полоса: {dbfs(rms)}, порог {dbfs(threshold)}, активность {level}/255")
+            else:
+                raw, edge, gate, peak, level, count = struct.unpack("<HHHBBB", data)
+                print(f"RAW {raw}, EDGE {edge}/{gate}, пик спектра {peak}/255, активность {level}/255")
+            print(f"Голосовые акценты: {count} (по модулю 256).")
             return
         if payload is None:
             points = await client.read_gatt_char(POINT_MAP_UUID)
@@ -64,16 +85,29 @@ if __name__ == "__main__":
     commands.add_parser("d", help="Запустить эффект «Два магнитных полюса»")
     commands.add_parser("u", help="Запустить эффект «Выдох сферы»")
     commands.add_parser("s", help="Запустить эффект «Падающие искры»")
+    commands.add_parser("t", help="Запустить эффект «Световой ткацкий станок»")
+    commands.add_parser("z", help="Запустить эффект «Затмение»")
+    commands.add_parser("n", help="Запустить эффект «Созвездия»")
+    commands.add_parser("j", help="Запустить эффект «Спектральный компас»")
+    commands.add_parser("i", help="Запустить эффект «Световой отпечаток»")
+    commands.add_parser("y", help="Запустить эффект «Маятник»")
     commands.add_parser("k", help="Перезапустить оценку фонового шума")
     commands.add_parser("mic", help="Прочитать уровень INMP441 и порог хлопка")
+    commands.add_parser("mic-voice", help="Прочитать уровень, порог и счётчик голосовой активности")
+    commands.add_parser("mic-up", help="Увеличить чувствительность на одну ступень")
+    commands.add_parser("mic-down", help="Уменьшить чувствительность на одну ступень")
+    commands.add_parser("sensitivity", help="Прочитать текущую ступень чувствительности")
     commands.add_parser("points", help="Считать адреса всех точек ручного режима")
     led = commands.add_parser("led", help="Задать цвет одного светодиода")
     led.add_argument("ring", type=int, choices=(1, 2, 3))
     led.add_argument("pixel", type=int, metavar="LED")
     led.add_argument("color", type=rgb, metavar="RRGGBB")
     args = parser.parse_args()
-    if args.command in ("points", "mic"):
+    if args.command in ("points", "mic", "mic-voice", "sensitivity"):
         payload = None
+        description = args.command
+    elif args.command in SENSITIVITY_STEPS:
+        payload = SENSITIVITY_STEPS[args.command]
         description = args.command
     elif args.command == "led":
         if not 0 <= args.pixel < 200:

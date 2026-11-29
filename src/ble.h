@@ -21,3 +21,6 @@ void ble_report_point(uint8_t ring, uint8_t pixel, bool movable);
 void ble_report_point_map(const uint8_t points[BLE_POINT_MAP_BYTES]);
 void ble_report_microphone(uint16_t rms, uint16_t background, uint16_t clap_threshold,
                            bool calibrating, uint8_t clap_count);
+void ble_report_sensitivity(uint8_t level, uint8_t levels);
+void ble_report_voice(uint16_t raw, uint16_t edge, uint16_t edge_gate, uint8_t spectral_peak,
+                      uint8_t level, uint8_t count);

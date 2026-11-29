@@ -299,10 +299,39 @@ static int access_firmware(uint16_t connection, uint16_t attribute,
     }
 }
 
+static int access_stream(uint16_t connection, uint16_t attribute,
+                         struct ble_gatt_access_ctxt *access, void *arg)
+{
+    (void)attribute;
+    (void)arg;
+    if (!transfer.active || transfer.owner != connection) {
+        return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
+    }
+    if (access->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        const size_t offset = transfer.received;
+        const uint8_t reply[] = {(uint8_t)offset, (uint8_t)(offset >> 8), (uint8_t)(offset >> 16)};
+        return os_mbuf_append(access->om, reply, sizeof(reply)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    uint8_t packet[DATA_HEADER_SIZE + MAX_CHUNK_SIZE];
+    uint16_t length;
+    if (ble_hs_mbuf_to_flat(access->om, packet, sizeof(packet), &length) != 0 ||
+        length <= DATA_HEADER_SIZE) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    if (packet[0] != OP_DATA) {
+        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    }
+    // receive_data only advances over a contiguous prefix. A duplicate or a
+    // packet beyond a missing offset leaves the AES and flash state untouched.
+    return receive_data(packet, length);
+}
+
 static const ble_uuid128_t SERVICE_UUID = BLE_UUID128_INIT(
     0x01, 0x01, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
 static const ble_uuid128_t FIRMWARE_UUID = BLE_UUID128_INIT(
     0x02, 0x01, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+static const ble_uuid128_t STREAM_UUID = BLE_UUID128_INIT(
+    0x03, 0x01, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
 
 static const struct ble_gatt_svc_def SERVICES[] = {
     {
@@ -310,6 +339,8 @@ static const struct ble_gatt_svc_def SERVICES[] = {
         .uuid = &SERVICE_UUID.u,
         .characteristics = (const struct ble_gatt_chr_def[]) {
             {.uuid = &FIRMWARE_UUID.u, .access_cb = access_firmware, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE},
+            {.uuid = &STREAM_UUID.u, .access_cb = access_stream,
+             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP},
             {0},
         },
     },

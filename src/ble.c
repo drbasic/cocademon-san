@@ -1,5 +1,6 @@
 #include "ble.h"
 #include "ble_ota.h"
+#include "effect_config.h"
 #include <stdatomic.h>
 #include <string.h>
 
@@ -20,8 +21,10 @@ static QueueHandle_t point_map;
 static uint8_t max_ring;
 static uint8_t ring_size;
 static atomic_uint point_status;
+static atomic_uint sensitivity_status;
 static portMUX_TYPE microphone_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t microphone_status[8];
+static uint8_t voice_status[9];
 
 void ble_report_point(uint8_t ring, uint8_t pixel, bool movable)
 {
@@ -38,6 +41,53 @@ static const ble_uuid128_t point_map_uuid = BLE_UUID128_INIT(
     0x03, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
 static const ble_uuid128_t microphone_uuid = BLE_UUID128_INIT(
     0x04, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+static const ble_uuid128_t sensitivity_uuid = BLE_UUID128_INIT(
+    0x05, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+static const ble_uuid128_t voice_uuid = BLE_UUID128_INIT(
+    0x06, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+static const ble_uuid128_t effect_config_uuid = BLE_UUID128_INIT(
+    0x07, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+static const ble_uuid128_t effect_config_service_uuid = BLE_UUID128_INIT(
+    0x08, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+
+void ble_report_voice(uint16_t raw, uint16_t edge, uint16_t edge_gate, uint8_t spectral_peak,
+                      uint8_t level, uint8_t count)
+{
+    const uint8_t status[] = {raw, raw >> 8, edge, edge >> 8, edge_gate, edge_gate >> 8,
+                             spectral_peak, level, count};
+    portENTER_CRITICAL(&microphone_lock);
+    memcpy(voice_status, status, sizeof(status));
+    portEXIT_CRITICAL(&microphone_lock);
+}
+
+static int read_voice(uint16_t conn_handle, uint16_t attr_handle,
+                      struct ble_gatt_access_ctxt *access, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+    uint8_t status[sizeof(voice_status)];
+    portENTER_CRITICAL(&microphone_lock);
+    memcpy(status, voice_status, sizeof(status));
+    portEXIT_CRITICAL(&microphone_lock);
+    return os_mbuf_append(access->om, status, sizeof(status)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+void ble_report_sensitivity(uint8_t level, uint8_t levels)
+{
+    atomic_store(&sensitivity_status, ((unsigned)levels << 8) | level);
+}
+
+static int read_sensitivity(uint16_t conn_handle, uint16_t attr_handle,
+                            struct ble_gatt_access_ctxt *access, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+    const unsigned status = atomic_load(&sensitivity_status);
+    const uint8_t bytes[] = {status, status >> 8};
+    return os_mbuf_append(access->om, bytes, sizeof(bytes)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
 
 void ble_report_microphone(uint16_t rms, uint16_t background, uint16_t clap_threshold,
                            bool calibrating, uint8_t clap_count)
@@ -108,10 +158,34 @@ static int write_command(uint16_t conn_handle, uint16_t attr_handle,
         }
     } else if (length != 1) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-    } else if (command.code == '\0' || strchr("cwvhmfopxbarkegdus?", command.code) == NULL) {
+    } else if (command.code == '\0' || strchr("cwvhmfopxbarkegdustznjiy+-?", command.code) == NULL) {
         return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
     }
     return xQueueSend(commands, &command, 0) == pdTRUE ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+static int access_effect_config(uint16_t conn_handle, uint16_t attr_handle,
+                                struct ble_gatt_access_ctxt *access, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+    uint8_t data[EFFECT_CONFIG_BYTES];
+    if (access->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        effect_config_read(data);
+        return os_mbuf_append(access->om, data, sizeof(data)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+
+    uint16_t length;
+    if (ble_hs_mbuf_to_flat(access->om, data, sizeof(data), &length) != 0 ||
+        (length != EFFECT_CONFIG_BYTES && length != EFFECT_CONFIG_PATCH_BYTES)) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    const esp_err_t result = effect_config_write(data, length);
+    if (result == ESP_ERR_INVALID_ARG) {
+        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    }
+    return result == ESP_OK ? 0 : BLE_ATT_ERR_UNLIKELY;
 }
 
 static const struct ble_gatt_svc_def services[] = {
@@ -123,6 +197,22 @@ static const struct ble_gatt_svc_def services[] = {
              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE},
             {.uuid = &point_map_uuid.u, .access_cb = read_point_map, .flags = BLE_GATT_CHR_F_READ},
             {.uuid = &microphone_uuid.u, .access_cb = read_microphone, .flags = BLE_GATT_CHR_F_READ},
+            {.uuid = &sensitivity_uuid.u, .access_cb = read_sensitivity, .flags = BLE_GATT_CHR_F_READ},
+            {.uuid = &voice_uuid.u, .access_cb = read_voice, .flags = BLE_GATT_CHR_F_READ},
+            {0},
+        },
+    },
+    {0},
+};
+
+// Register after OTA so existing Bluetooth clients can keep their characteristic handles.
+static const struct ble_gatt_svc_def effect_config_service[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &effect_config_service_uuid.u,
+        .characteristics = (const struct ble_gatt_chr_def[]) {
+            {.uuid = &effect_config_uuid.u, .access_cb = access_effect_config,
+             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE},
             {0},
         },
     },
@@ -205,7 +295,8 @@ esp_err_t ble_start(uint8_t ring_count, uint8_t pixels_per_ring)
     ble_svc_gap_init();
     ble_svc_gatt_init();
     if (ble_svc_gap_device_name_set(DEVICE_NAME) != 0 ||
-        ble_gatts_count_cfg(services) != 0 || ble_gatts_add_svcs(services) != 0 || ble_ota_register() != 0) {
+        ble_gatts_count_cfg(services) != 0 || ble_gatts_add_svcs(services) != 0 || ble_ota_register() != 0 ||
+        ble_gatts_count_cfg(effect_config_service) != 0 || ble_gatts_add_svcs(effect_config_service) != 0) {
         return ESP_FAIL;
     }
     ble_hs_cfg.sync_cb = advertise;

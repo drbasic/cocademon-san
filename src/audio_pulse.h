@@ -8,6 +8,7 @@ enum { AUDIO_BACKGROUND_BLOCKS = 100 };
 typedef struct {
     uint8_t brightness;
     bool clap;
+    uint8_t voice;
 } audio_pulse_event_t;
 
 typedef struct {

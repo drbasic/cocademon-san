@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-enum { ORBIT_COUNT = 3, ORBIT_CROSSINGS = 6, ORBIT_NO_PIXEL = UINT8_MAX };
+enum { ORBIT_COUNT = 3, ORBIT_CROSSINGS = 6 };
 
 typedef struct {
     uint16_t head[ORBIT_COUNT];
@@ -21,7 +21,6 @@ typedef struct {
     uint8_t shared_ring;
     uint8_t shared_pixel;
     uint8_t other_ring;
-    uint8_t other_pixel;
     uint16_t shared_angle;
     uint16_t other_angle;
 } orbit_junction_t;

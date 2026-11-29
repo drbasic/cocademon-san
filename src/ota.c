@@ -15,7 +15,6 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
-#include "nvs_flash.h"
 
 #define OTA_SSID "Cocademon-OTA"
 #define OTA_PASSWORD "Cocademon-OTA-7F3K9M"
@@ -245,7 +244,6 @@ esp_err_t ota_start(void)
         return ESP_ERR_NO_MEM;
     }
     ota_release();
-    ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     ota_ap = esp_netif_create_default_wifi_ap();

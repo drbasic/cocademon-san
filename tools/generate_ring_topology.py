@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from ring_topology import ARCS, SHARED_PIXELS, face_routes
+from ring_topology import ARCS, JUNCTION_CENTERS, SHARED_PIXELS, face_routes, junction_arcs
 
 
 def render():
@@ -17,14 +17,12 @@ def render():
         "",
         "static const graph_arc_t GRAPH_ARCS[SURFACE_COUNT][ARC_COUNT] = {",
     ]
-    for surface, arcs in ARCS.items():
+    for surface in ARCS:
         lines.append(f"    [SURFACE_{surface.upper()}] = {{")
-        for arc in arcs:
-            assert len(arc.continuation) <= 1
-            continuation = arc.continuation[0] if arc.continuation else "UINT8_MAX"
+        for arc in junction_arcs(surface):
             lines.append(
                 f"        {{{nodes[arc.start]}, {nodes[arc.end]}, {arc.ring - 1}, "
-                f"{arc.first}, {arc.last}, {continuation}}},"
+                f"{arc.first}, {arc.last}}},"
             )
         lines.append("    },")
     lines.extend(("};", "", "static const uint8_t GRAPH_FACES[SURFACE_COUNT][FACE_COUNT][3] = {"))
@@ -33,9 +31,16 @@ def render():
         for face in face_routes(surface):
             lines.append("        {" + ", ".join(str(arcs.index(arc)) for arc in face) + "},")
         lines.append("    },")
-    lines.extend(("};", "", "static const graph_pixel_t GRAPH_SHARED[NODE_COUNT] = {"))
-    for name, (ring, pixel) in SHARED_PIXELS.items():
-        lines.append(f"    [{nodes[name]}] = {{{ring - 1}, {pixel}}},")
+    lines.extend(("};", "", "static const graph_pixel_t GRAPH_CENTERS[SURFACE_COUNT][NODE_COUNT] = {"))
+    for surface, centers in JUNCTION_CENTERS.items():
+        lines.append(f"    [SURFACE_{surface.upper()}] = {{")
+        for name in nodes:
+            if name in centers:
+                ring, pixel = centers[name]
+                lines.append(f"        [{nodes[name]}] = {{{ring - 1}, {pixel}}},")
+            else:
+                lines.append(f"        [{nodes[name]}] = {{UINT8_MAX, UINT8_MAX}},")
+        lines.append("    },")
     lines.extend(("};", ""))
     return "\n".join(lines)
 

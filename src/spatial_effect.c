@@ -6,31 +6,25 @@
 #include "orbit_effect.h"
 #include "ring_angles.h"
 
-typedef struct {
-    float x;
-    float y;
-    float z;
-} point_t;
-
 #define TURN 6.28318530718f
 #define MIN_RING_TILT (TURN * 25.0f / 360.0f)
 #define MAX_RING_TILT (TURN * 70.0f / 360.0f)
 
-static point_t coordinates[3][200];
+static spatial_point_t coordinates[3][200];
 static bool coordinates_ready;
 
-static point_t point_on_ring(unsigned ring, uint16_t angle)
+static spatial_point_t point_on_ring(unsigned ring, uint16_t angle)
 {
     const float radians = angle * (TURN / 65536.0f);
     const float cosine = cosf(radians);
     const float sine = sinf(radians);
     if (ring == 0) {
-        return (point_t){0.0f, cosine, sine};
+        return (spatial_point_t){0.0f, cosine, sine};
     }
     if (ring == 1) {
-        return (point_t){sine, 0.0f, cosine};
+        return (spatial_point_t){sine, 0.0f, cosine};
     }
-    return (point_t){cosine, sine, 0.0f};
+    return (spatial_point_t){cosine, sine, 0.0f};
 }
 
 static void init_coordinates(void)
@@ -51,6 +45,12 @@ static void init_coordinates(void)
     coordinates_ready = true;
 }
 
+const spatial_point_t *spatial_ring_points(unsigned ring)
+{
+    init_coordinates();
+    return coordinates[ring];
+}
+
 void aurora_reset(aurora_effect_t *effect)
 {
     *effect = (aurora_effect_t){0};
@@ -69,8 +69,8 @@ void aurora_accent(aurora_effect_t *effect, uint8_t strength)
 void aurora_tick(aurora_effect_t *effect, uint8_t sound)
 {
     const float target = sound / 255.0f;
-    effect->sound += (target - effect->sound) * (target > effect->sound ? 0.48f : 0.13f);
-    effect->phase += 0.027f + 0.065f * effect->sound;
+    effect->sound += (target - effect->sound) * (target > effect->sound ? 0.38f : 0.10f);
+    effect->phase += 0.011f + 0.105f * effect->sound;
     if (effect->phase >= TURN) {
         effect->phase -= TURN;
     }
@@ -93,10 +93,10 @@ void aurora_render(const aurora_effect_t *effect, unsigned ring, ws2815_pixel_t 
     const float dx = cosf(effect->phase);
     const float dy = sinf(effect->phase);
     const float width = 0.36f + 0.18f * effect->sound;
-    const float ambient = 0.70f + 0.30f * effect->sound;
+    const float ambient = 0.24f + 0.76f * effect->sound;
     const float white_peak = 110.0f;
     for (unsigned i = 0; i < count; ++i) {
-        const point_t point = coordinates[ring][i];
+        const spatial_point_t point = coordinates[ring][i];
         const float along = dx * point.x + dy * point.y;
         const float green = band(0.78f * along + 0.55f * point.z - 0.26f, width);
         const float violet = band(0.62f * along - 0.62f * point.z + 0.28f, width + 0.10f);
@@ -149,7 +149,7 @@ void tilted_ring_render(const tilted_ring_effect_t *effect, unsigned ring,
     const float trail_x = horizontal * cosf(effect->phase - lag);
     const float trail_y = horizontal * sinf(effect->phase - lag);
     for (unsigned i = 0; i < count; ++i) {
-        const point_t point = coordinates[ring][i];
+        const spatial_point_t point = coordinates[ring][i];
         const float line = band(x * point.x + y * point.y + z * point.z, 0.135f);
         const float trail = (1.0f - line) *
             band(trail_x * point.x + trail_y * point.y + z * point.z, 0.177f);

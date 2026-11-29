@@ -4,6 +4,12 @@
 
 #include "ws2815.h"
 
+typedef struct {
+    float x, y, z;
+} spatial_point_t;
+
+const spatial_point_t *spatial_ring_points(unsigned ring);
+
 enum { AURORA_PULSES = 3 };
 
 typedef struct {

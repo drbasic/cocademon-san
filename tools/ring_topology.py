@@ -77,3 +77,39 @@ def face_routes(surface):
     for pole in ("top", "bottom"):
         for first, second in FACE_SIDES:
             yield arcs[pole, first], arcs[first, second], arcs[second, pole]
+
+
+# The route demo retains its original boundaries. These are the nearest
+# measured rays on each side of each arc, in the same order as ARCS.
+JUNCTION_PORTS = {
+    "outer": (
+        (47, 24), (48, 71), (0, 23), (95, 72), (24, 47), (72, 49),
+        (23, 0), (73, 96), (174, 150), (124, 148), (122, 98), (176, 199),
+    ),
+    "inner": (
+        (140, 161), (139, 118), (183, 162), (96, 117), (190, 168), (144, 166),
+        (97, 119), (143, 121), (72, 49), (25, 47), (23, 0), (74, 97),
+    ),
+}
+
+JUNCTION_CENTERS = {
+    "outer": {node: pixel for node, pixel in SHARED_PIXELS.items() if node != "bottom"},
+    "inner": {
+        "top": (2, 167),
+        "bottom": (2, 120),
+        "yellow": (3, 73),
+        "violet": (3, 24),
+        "green": (3, 48),
+    },
+}
+
+
+def junction_arcs(surface):
+    """Trim each measured route to the rays nearest its two junctions."""
+    for arc, (first, last) in zip(ARCS[surface], JUNCTION_PORTS[surface], strict=True):
+        pixels = [pixel for _, pixel in arc.pixels()]
+        segment = pixels[pixels.index(first):pixels.index(last) + 1]
+        assert len(segment) >= 2, (surface, arc)
+        step = 1 if segment[1] > first else -1
+        assert segment == list(range(first, last + step, step)), (surface, arc)
+        yield Arc(arc.start, arc.end, arc.ring, first, last)

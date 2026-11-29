@@ -15,25 +15,25 @@ enum {
 static const int16_t STEPS[ORBIT_COUNT] = {830, -690, 560};
 
 // Ring 1 uses axes Y/Z, ring 2 uses Z/X, and ring 3 uses X/Y.
-// Each junction uses one measured pixel as the output for both logical rings.
+// These angular landmarks locate comet encounters and anchor the spatial model.
 const orbit_junction_t ORBIT_JUNCTIONS[ORBIT_CROSSINGS] = {
-    {.shared_ring = 1, .shared_pixel = 48, .other_ring = 0, .other_pixel = 49,
+    {.shared_ring = 1, .shared_pixel = 48, .other_ring = 0,
      .shared_angle = 0, .other_angle = QUARTER_TURN},
     // Ring 1 has a gap between LEDs 96 and 183 at this junction.
-    {.shared_ring = 1, .shared_pixel = 120, .other_ring = 0, .other_pixel = ORBIT_NO_PIXEL,
+    {.shared_ring = 1, .shared_pixel = 120, .other_ring = 0,
      .shared_angle = HALF_TURN, .other_angle = THREE_QUARTERS},
     // Ring 1 has a gap between LEDs 23 and 24 at this junction.
-    {.shared_ring = 2, .shared_pixel = 175, .other_ring = 0, .other_pixel = ORBIT_NO_PIXEL,
+    {.shared_ring = 2, .shared_pixel = 175, .other_ring = 0,
      .shared_angle = QUARTER_TURN, .other_angle = 0},
     // Ring 1 has a gap between LEDs 71 and 72 at this junction.
-    {.shared_ring = 2, .shared_pixel = 123, .other_ring = 0, .other_pixel = ORBIT_NO_PIXEL,
+    {.shared_ring = 2, .shared_pixel = 123, .other_ring = 0,
      .shared_angle = THREE_QUARTERS, .other_angle = HALF_TURN},
     // Ring 2 has a gap between LEDs 23 and 24 at this junction.
-    {.shared_ring = 2, .shared_pixel = 149, .other_ring = 1, .other_pixel = ORBIT_NO_PIXEL,
+    {.shared_ring = 2, .shared_pixel = 149, .other_ring = 1,
      .shared_angle = 0, .other_angle = QUARTER_TURN},
     // Ring 2 has a gap between LEDs 72 and 73 at this junction.
     // On this assembly, ring 3 address 97 lights both the inner and outer LEDs.
-    {.shared_ring = 2, .shared_pixel = 97, .other_ring = 1, .other_pixel = ORBIT_NO_PIXEL,
+    {.shared_ring = 2, .shared_pixel = 97, .other_ring = 1,
      .shared_angle = HALF_TURN, .other_angle = THREE_QUARTERS},
 };
 

@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "ws2815.h"
+#include "audio_spectrum.h"
 
 enum { GRAPH_RINGS = 3, GRAPH_PIXELS = 200 };
 
@@ -13,9 +14,16 @@ typedef enum {
     GRAPH_POLES,
     GRAPH_BREATH,
     GRAPH_SPARKS,
+    GRAPH_WEAVE,
+    GRAPH_ECLIPSE,
+    GRAPH_CONSTELLATIONS,
+    GRAPH_COMPASS,
+    GRAPH_IMPRINT,
+    GRAPH_PENDULUM,
 } graph_effect_kind_t;
 
 void graph_effect_reset(graph_effect_kind_t kind, uint32_t seed);
 void graph_effect_accent(uint8_t strength);
-void graph_effect_tick(uint8_t sound);
+void graph_effect_tick(uint8_t sound, const uint8_t bands[AUDIO_BANDS]);
 void graph_effect_render(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS]);
+void graph_join_frame(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS], bool smooth_rays);
