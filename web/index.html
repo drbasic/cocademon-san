@@ -45,6 +45,7 @@ const effects = {
 };
 for (const [code, title] of Object.entries(effects)) el('effect').add(new Option(title, code));
 let online = false;
+let rssi = null;
 let busy = false;
 let brightness = {};
 let dirty = false;
@@ -52,7 +53,9 @@ function repaint() {
   document.querySelectorAll('[data-device]').forEach(item => item.disabled = busy || !online);
   el('connect').disabled = busy;
   el('status').classList.toggle('online', online);
-  el('status').textContent = busy ? 'Связь с платой…' : online ? 'Плата на связи' : 'Нет связи с платой';
+  const signal = Number.isFinite(rssi) ? ` · BLE: ${rssi} дБм` : '';
+  el('status').textContent = busy ? 'Связь с платой…' :
+    online ? 'Плата на связи' + signal : 'Нет связи с платой';
 }
 function slider() {
   el('brightnessValue').value = el('brightness').value + '%';
@@ -76,6 +79,7 @@ async function request(path, payload) {
       throw new Error(data.error);
     }
     online = data.connected;
+    rssi = data.rssi;
     if (data.brightness) {
       brightness = data.brightness;
       if (!dirty || path === '/api/brightness') {

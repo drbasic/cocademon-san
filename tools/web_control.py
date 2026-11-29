@@ -16,7 +16,16 @@ LOCK = threading.Lock()
 
 
 async def exchange(action, data):
-    device = await BleakScanner.find_device_by_address(ADDRESS, timeout=5)
+    rssi = None
+
+    def match(device, advertisement):
+        nonlocal rssi
+        if device.address.upper() != ADDRESS:
+            return False
+        rssi = advertisement.rssi
+        return True
+
+    device = await BleakScanner.find_device_by_filter(match, timeout=5)
     if device is None:
         raise ConnectionError("Плата недоступна по BLE")
     async with BleakClient(device, timeout=8) as client:
@@ -27,7 +36,7 @@ async def exchange(action, data):
             patch = encode_patch(data["effect"], {"idle_brightness": gain, "sound_brightness": gain})
             await client.write_gatt_char(CONFIG_UUID, patch, response=True)
         level, levels = await client.read_gatt_char(SENSITIVITY_UUID)
-        result = {"connected": True, "level": level, "levels": levels}
+        result = {"connected": True, "level": level, "levels": levels, "rssi": rssi}
         if action in ("status", "brightness"):
             profile = decode(bytes(await client.read_gatt_char(CONFIG_UUID)))
             result["brightness"] = {
