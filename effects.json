@@ -150,6 +150,26 @@
       "red": 100,
       "green": 100,
       "blue": 100
+    },
+    "q": {
+      "idle_brightness": 100,
+      "sound_brightness": 100,
+      "idle_speed": 100,
+      "sound_speed": 100,
+      "accent": 100,
+      "red": 100,
+      "green": 100,
+      "blue": 100
+    },
+    "S": {
+      "idle_brightness": 100,
+      "sound_brightness": 100,
+      "idle_speed": 100,
+      "sound_speed": 100,
+      "accent": 100,
+      "red": 100,
+      "green": 100,
+      "blue": 100
     }
   },
   "tuning": {
@@ -300,30 +320,44 @@
       "cross_chance": 0.33333334,
       "head_glow": 35,
       "head_threshold": 0.78,
-      "step_fade": 37
+      "step_fade": 37,
+      "thread_count": 3,
+      "hue_1": 32,
+      "hue_2": 190,
+      "hue_3": 285,
+      "saturation": 0.9,
+      "random_colors": 1,
+      "lifetime_ticks": 160,
+      "fade_ticks": 12
     },
     "z": {
-      "corona_width": 0.115,
-      "shadow_edge": 0.48,
-      "sound_shadow": 0.68,
-      "tilt": 0.53,
       "rotation_step": 0.031,
-      "sound_rotation": 0.045,
-      "response": 0.043,
-      "corona_glow": 1,
-      "disc_glow": 1,
-      "flash_glow": 68
+      "response": 0.3,
+      "beam_glow": 1,
+      "motion_mode": 0,
+      "quiet_diameter": 74,
+      "sound_diameter": 132,
+      "sound_gain": 3,
+      "edge_falloff": 0.35,
+      "beacon_elevation": 12
     },
     "n": {
       "life_ticks": 100,
       "build_ticks": 12,
       "fade_ticks": 36,
-      "idle_interval": 83,
+      "idle_interval": 0,
       "twinkle_speed": 0.12,
-      "star_floor": 0.25,
-      "star_glow": 1,
-      "line_glow": 1,
-      "node_glow": 1
+      "star_floor": 0.06,
+      "star_glow": 1.7,
+      "line_glow": 0,
+      "node_glow": 1,
+      "flash_gain": 1.45,
+      "flash_hold": 0.82,
+      "asteroid_speed": 7.5,
+      "asteroid_trail": 11,
+      "asteroid_glow": 1,
+      "sound_threshold": 0.11,
+      "sound_spawn": 0.16
     },
     "j": {
       "band_spacing": 0.79,
@@ -348,17 +382,51 @@
     },
     "y": {
       "idle_step": 0.099,
-      "sound_step": 0.018,
+      "sound_drive": 0.55,
       "idle_range": 0.52,
       "clap_range": 0.22,
       "range_hold": 0.992,
-      "claps_to_switch": 3,
       "core_width": 0.19,
       "trail_width": 0.23,
       "trail_offset": 0.26,
       "core_glow": 1,
-      "trail_glow": 1,
-      "switch_range": 0.86
+      "trail_glow": 1
+    },
+    "q": {
+      "quiet_rotation": 0.014,
+      "sound_rotation": 0.17,
+      "reverse_threshold": 0.14,
+      "rotation_response": 0.07,
+      "volume_gain": 1.8,
+      "quiet_glow": 0.28,
+      "sound_glow": 1,
+      "lobes": 3,
+      "pattern_sharpness": 0.72,
+      "loud_threshold": 0.55,
+      "clap_threshold": 36,
+      "flash_hold": 0.78,
+      "flash_interval": 9,
+      "pole_start": 0.64,
+      "pole_glow": 1,
+      "color_offset": 0
+    },
+    "S": {
+      "bass_rotation": 0.013,
+      "mid_rotation": 0.018,
+      "treble_rotation": 0.024,
+      "bass_gain": 1.4,
+      "mid_gain": 1.65,
+      "treble_gain": 1.8,
+      "sound_rotation": 0.19,
+      "band_gate": 0.07,
+      "attack": 0.32,
+      "release": 0.11,
+      "lobes": 2,
+      "trail_glow": 0.28,
+      "quiet_glow": 0.32,
+      "sound_glow": 1,
+      "hue_shift": 28,
+      "pattern_sharpness": 0.65
     }
   }
 }

@@ -83,11 +83,13 @@ typedef enum {
     DISPLAY_BREATH,
     DISPLAY_SPARKS,
     DISPLAY_WEAVE,
-    DISPLAY_ECLIPSE,
+    DISPLAY_SPOTLIGHT,
     DISPLAY_CONSTELLATIONS,
     DISPLAY_COMPASS,
     DISPLAY_IMPRINT,
     DISPLAY_PENDULUM,
+    DISPLAY_EQUATOR,
+    DISPLAY_SPECTRAL_RINGS,
 } display_mode_t;
 
 typedef struct {
@@ -106,14 +108,15 @@ typedef struct {
 static const char *const TAG = "cocademon";
 static const char COMMAND_HELP[] =
     "Effects: a = aurora, r = tilted ring, o = orbits, f = fire, e = echo, g = faces, "
-    "d = poles, u = breath, s = sparks, t = weave, z = eclipse, n = constellations, "
-    "j = spectrum, i = imprint, y = pendulum. "
+    "d = poles, u = breath, s = sparks, t = weave, z = spotlight, n = constellations, "
+    "j = spectrum, i = imprint, y = pendulum, q = equator, S = spectral rings. "
     "Controls: c = calibration, w = running pixel, v = manual pixel, h = height sweep, "
     "m = sound sweep, p = pause, b = power test, k = clap background, + and - = mic sensitivity, x = stop, ? = help";
 static const display_mode_t EFFECTS[] = {
     DISPLAY_AURORA, DISPLAY_TILTED_RING, DISPLAY_ORBITS, DISPLAY_FIRE,
     DISPLAY_ECHO, DISPLAY_FACES, DISPLAY_POLES, DISPLAY_BREATH, DISPLAY_SPARKS,
-    DISPLAY_WEAVE, DISPLAY_ECLIPSE, DISPLAY_CONSTELLATIONS, DISPLAY_COMPASS, DISPLAY_IMPRINT, DISPLAY_PENDULUM,
+    DISPLAY_WEAVE, DISPLAY_SPOTLIGHT, DISPLAY_CONSTELLATIONS, DISPLAY_COMPASS, DISPLAY_IMPRINT, DISPLAY_PENDULUM,
+    DISPLAY_EQUATOR, DISPLAY_SPECTRAL_RINGS,
 };
 static const char EFFECT_COMMANDS[] = EFFECT_CONFIG_COMMANDS;
 enum { EFFECT_COUNT = sizeof(EFFECTS) / sizeof(EFFECTS[0]) };
@@ -278,7 +281,9 @@ static uint8_t effect_sound_level(display_mode_t mode, const audio_features_t *a
     if (mode == DISPLAY_TILTED_RING && audio->sustained_voice > audio->level) {
         return audio->sustained_voice;
     }
-    if ((mode == DISPLAY_FIRE || mode == DISPLAY_SPARKS) && audio->sustained_voice / 2 > audio->level) {
+    if ((mode == DISPLAY_FIRE || mode == DISPLAY_SPARKS || mode == DISPLAY_SPOTLIGHT ||
+         mode == DISPLAY_CONSTELLATIONS || mode == DISPLAY_PENDULUM) &&
+        audio->sustained_voice / 2 > audio->level) {
         return audio->sustained_voice / 2;
     }
     return mode == DISPLAY_BREATH ? audio->voice : audio->level;
@@ -348,24 +353,25 @@ static void show_fire(const fire_effect_t *fire, const bool enabled[STRIP_COUNT]
 
 static bool is_effect(display_mode_t mode)
 {
-    return mode >= DISPLAY_FIRE && mode <= DISPLAY_PENDULUM;
+    return mode >= DISPLAY_FIRE && mode <= DISPLAY_SPECTRAL_RINGS;
 }
 
 static bool is_graph_effect(display_mode_t mode)
 {
-    return mode >= DISPLAY_ECHO && mode <= DISPLAY_PENDULUM;
+    return mode >= DISPLAY_ECHO && mode <= DISPLAY_SPECTRAL_RINGS;
 }
 
 static void show_graph_effect(display_mode_t mode, const effect_output_t *output)
 {
     static ws2815_pixel_t pixels[STRIP_COUNT][STRIP_PIXELS];
     graph_effect_render(pixels);
-    if (mode == DISPLAY_SPARKS) {
+    if (mode == DISPLAY_SPARKS || mode == DISPLAY_SPOTLIGHT || mode == DISPLAY_CONSTELLATIONS ||
+        mode == DISPLAY_EQUATOR || mode == DISPLAY_SPECTRAL_RINGS) {
         show_effect_frame(pixels, output);
         return;
     }
     const bool smooth_rays = mode == DISPLAY_POLES || mode == DISPLAY_BREATH ||
-                             mode == DISPLAY_ECLIPSE || mode == DISPLAY_COMPASS || mode == DISPLAY_IMPRINT;
+                             mode == DISPLAY_COMPASS || mode == DISPLAY_IMPRINT;
     show_joined_effect_frame(pixels, smooth_rays, output);
 }
 
@@ -405,11 +411,13 @@ static display_mode_t start_effect(unsigned index, aurora_effect_t *aurora, tilt
             [DISPLAY_BREATH - DISPLAY_ECHO] = GRAPH_BREATH,
             [DISPLAY_SPARKS - DISPLAY_ECHO] = GRAPH_SPARKS,
             [DISPLAY_WEAVE - DISPLAY_ECHO] = GRAPH_WEAVE,
-            [DISPLAY_ECLIPSE - DISPLAY_ECHO] = GRAPH_ECLIPSE,
+            [DISPLAY_SPOTLIGHT - DISPLAY_ECHO] = GRAPH_SPOTLIGHT,
             [DISPLAY_CONSTELLATIONS - DISPLAY_ECHO] = GRAPH_CONSTELLATIONS,
             [DISPLAY_COMPASS - DISPLAY_ECHO] = GRAPH_COMPASS,
             [DISPLAY_IMPRINT - DISPLAY_ECHO] = GRAPH_IMPRINT,
             [DISPLAY_PENDULUM - DISPLAY_ECHO] = GRAPH_PENDULUM,
+            [DISPLAY_EQUATOR - DISPLAY_ECHO] = GRAPH_EQUATOR,
+            [DISPLAY_SPECTRAL_RINGS - DISPLAY_ECHO] = GRAPH_SPECTRAL_RINGS,
         };
         graph_effect_reset(graph_kinds[mode - DISPLAY_ECHO], esp_random());
     } else {
@@ -725,7 +733,11 @@ void app_main(void)
             orbit_accent(&orbits, clap);
         } else if (mode == DISPLAY_FIRE && !paused && sharp_impulse && clap) {
             fire_accent(&fire, clap);
-        } else if (mode == DISPLAY_SPARKS && !paused && has_pulse) {
+        } else if (mode == DISPLAY_EQUATOR && !paused && sharp_impulse && clap) {
+            graph_effect_accent(clap);
+        } else if ((mode == DISPLAY_SPARKS || mode == DISPLAY_SPOTLIGHT || mode == DISPLAY_CONSTELLATIONS ||
+                    mode == DISPLAY_PENDULUM) &&
+                   !paused && has_pulse) {
             const uint8_t impulse = sharp_impulse ? clap : 0;
             const uint8_t spectral = audio.sustained_voice > 0 ? voice : 0;
             const uint8_t strength = impulse > spectral ? impulse : spectral;
@@ -891,7 +903,7 @@ void app_main(void)
             } else if (mode == DISPLAY_ORBITS) {
                 orbit_tick(&orbits, sound_level, config.idle_speed, config.sound_speed);
             } else if (is_graph_effect(mode)) {
-                graph_effect_tick(sound_level, audio.bands);
+                graph_effect_tick(sound_level, audio.bands, config.idle_speed, config.sound_speed);
             } else {
                 band_height += mode == DISPLAY_AUDIO_SWEEP ? AUDIO_HEIGHT_STEP : HEIGHT_STEP;
                 if (band_height > OUTER_RADIUS) {
@@ -907,7 +919,8 @@ void app_main(void)
             const unsigned speed = is_effect(mode) ?
                 blend_percent(config.idle_speed, config.sound_speed,
                               mode == DISPLAY_FIRE ? fire_activity(&fire) : sound_level) : 100;
-            next_step = now + (mode == DISPLAY_ORBITS ? WAVE_STEP_US : WAVE_STEP_US * 100 / speed);
+            const bool fixed_cadence = mode == DISPLAY_ORBITS || mode == DISPLAY_SPECTRAL_RINGS;
+            next_step = now + (fixed_cadence ? WAVE_STEP_US : WAVE_STEP_US * 100 / speed);
             refresh = true;
         }
         const effect_output_t output = effect_output(&config, mode == DISPLAY_FIRE ? fire_activity(&fire) : sound_level);

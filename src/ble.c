@@ -159,7 +159,7 @@ static int write_command(uint16_t conn_handle, uint16_t attr_handle,
         }
     } else if (length != 1) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-    } else if (command.code == '\0' || strchr("cwvhmfopxbarkegdustznjiy+-?", command.code) == NULL) {
+    } else if (command.code == '\0' || strchr("cwvhmpxbk+-?" EFFECT_CONFIG_COMMANDS, command.code) == NULL) {
         return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
     }
     return xQueueSend(commands, &command, 0) == pdTRUE ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
@@ -179,7 +179,7 @@ static int access_effect_config(uint16_t conn_handle, uint16_t attr_handle,
 
     uint16_t length;
     if (ble_hs_mbuf_to_flat(access->om, data, sizeof(data), &length) != 0 ||
-        (length != EFFECT_CONFIG_BYTES && length != EFFECT_CONFIG_PATCH_BYTES)) {
+        (length != EFFECT_CONFIG_PATCH_BYTES && !effect_config_profile_size(length))) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
     const esp_err_t result = effect_config_write(data, length);
@@ -256,6 +256,8 @@ static const struct ble_gatt_svc_def effect_config_service[] = {
             TUNING_CHARACTERISTIC(j, 0x1c),
             TUNING_CHARACTERISTIC(i, 0x1d),
             TUNING_CHARACTERISTIC(y, 0x1e),
+            TUNING_CHARACTERISTIC(q, 0x1f),
+            TUNING_CHARACTERISTIC(S, 0x20),
             {0},
         },
     },

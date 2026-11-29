@@ -27,13 +27,14 @@ static bool valid(char effect, const effect_config_t *config)
            config->red <= 200 && config->green <= 200 && config->blue <= 200;
 }
 
-static bool decode(const uint8_t data[EFFECT_CONFIG_BYTES], effect_config_t *configs)
+static bool decode(const uint8_t *data, size_t size, effect_config_t *configs)
 {
-    if (data[0] != CONFIG_VERSION) {
+    if (!effect_config_profile_size(size) || data[0] != CONFIG_VERSION) {
         return false;
     }
-    for (unsigned i = 0; i < EFFECT_CONFIG_COUNT; ++i) {
-        const uint8_t *record = data + 1 + i * (1 + sizeof(effect_config_t));
+    const unsigned count = (size - 1) / EFFECT_CONFIG_RECORD_BYTES;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t *record = data + 1 + i * EFFECT_CONFIG_RECORD_BYTES;
         memcpy(&configs[i], record + 1, sizeof(configs[i]));
         if (record[0] != COMMANDS[i] || !valid(COMMANDS[i], &configs[i])) {
             return false;
@@ -46,7 +47,7 @@ static void encode(const effect_config_t *configs, uint8_t data[EFFECT_CONFIG_BY
 {
     data[0] = CONFIG_VERSION;
     for (unsigned i = 0; i < EFFECT_CONFIG_COUNT; ++i) {
-        uint8_t *record = data + 1 + i * (1 + sizeof(effect_config_t));
+        uint8_t *record = data + 1 + i * EFFECT_CONFIG_RECORD_BYTES;
         record[0] = COMMANDS[i];
         memcpy(record + 1, &configs[i], sizeof(configs[i]));
     }
@@ -65,7 +66,8 @@ void effect_config_load(void)
         size_t size = sizeof(data);
         result = nvs_get_blob(handle, KEY, data, &size);
         nvs_close(handle);
-        if (result == ESP_OK && size == sizeof(data) && decode(data, stored)) {
+        memcpy(stored, active, sizeof(stored));
+        if (result == ESP_OK && decode(data, size, stored)) {
             memcpy(active, stored, sizeof(active));
             return;
         }
@@ -114,13 +116,14 @@ esp_err_t effect_config_write(const uint8_t *data, size_t size)
         return ESP_ERR_INVALID_STATE;
     }
     effect_config_t configs[EFFECT_CONFIG_COUNT];
+    // A full profile from before the new effect keeps its current settings.
+    memcpy(configs, active, sizeof(configs));
     if (size == EFFECT_CONFIG_PATCH_BYTES && data[0] == CONFIG_VERSION && data[1] && data[2]) {
         const char *command = strchr(COMMANDS, data[1]);
         if (command == NULL) {
             ota_release();
             return ESP_ERR_INVALID_ARG;
         }
-        memcpy(configs, active, sizeof(configs));
         uint8_t *fields = (uint8_t *)&configs[command - COMMANDS];
         for (unsigned field = 0; field < sizeof(effect_config_t); ++field) {
             if (data[2] & (1u << field)) {
@@ -131,7 +134,7 @@ esp_err_t effect_config_write(const uint8_t *data, size_t size)
             ota_release();
             return ESP_ERR_INVALID_ARG;
         }
-    } else if (size != EFFECT_CONFIG_BYTES || !decode(data, configs)) {
+    } else if (!decode(data, size, configs)) {
         ota_release();
         return ESP_ERR_INVALID_ARG;
     }

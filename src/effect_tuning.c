@@ -10,7 +10,8 @@
 #include "effect_config.h"
 #include "ota.h"
 
-enum { TUNING_VERSION = 1, LETTERS = 'z' - 'a' + 1 };
+enum { TUNING_VERSION = 1, LETTER_CASE_SIZE = 'z' - 'a' + 1, LETTERS = 2 * LETTER_CASE_SIZE };
+#define TUNING_INDEX(effect) ((effect) >= 'a' ? (effect) - 'a' : LETTER_CASE_SIZE + (effect) - 'A')
 _Static_assert(sizeof(float) == 4, "BLE tuning uses four-byte floats");
 
 typedef struct {
@@ -21,7 +22,7 @@ typedef struct {
 
 static const char NAMESPACE[] = "effect_tuning";
 static const parameter_t parameters[LETTERS][EFFECT_TUNING_SLOTS] = {
-#define TUNE(effect, slot, symbol, name, value, low, high) [effect - 'a'][slot] = {value, low, high},
+#define TUNE(effect, slot, symbol, name, value, low, high) [TUNING_INDEX(effect)][slot] = {value, low, high},
 #include "effect_tuning.def"
 #undef TUNE
 };
@@ -83,7 +84,7 @@ void effect_tuning_load(void)
     nvs_handle_t handle;
     const bool has_storage = nvs_open(NAMESPACE, NVS_READONLY, &handle) == ESP_OK;
     for (const char *effect = EFFECT_CONFIG_COMMANDS; *effect; ++effect) {
-        const unsigned index = *effect - 'a';
+        const unsigned index = TUNING_INDEX(*effect);
         for (unsigned slot = 0; slot < EFFECT_TUNING_SLOTS; ++slot) {
             active[index][slot] = parameters[index][slot].initial;
         }
@@ -111,7 +112,7 @@ bool effect_tuning_select(char effect)
 {
     static char selected;
     static unsigned selected_revision;
-    const unsigned index = effect - 'a';
+    const unsigned index = TUNING_INDEX(effect);
     portENTER_CRITICAL(&lock);
     const bool changed = selected != effect || selected_revision != revisions[index];
     if (changed) {
@@ -125,7 +126,7 @@ bool effect_tuning_select(char effect)
 
 void effect_tuning_read(char effect, uint8_t data[EFFECT_TUNING_BYTES])
 {
-    const unsigned index = effect - 'a';
+    const unsigned index = TUNING_INDEX(effect);
     portENTER_CRITICAL(&lock);
     encode(index, active[index], data);
     portEXIT_CRITICAL(&lock);
@@ -138,7 +139,7 @@ static esp_err_t save(char effect, const float *values)
     if (result == ESP_OK) {
         char key[] = {effect, '\0'};
         uint8_t data[EFFECT_TUNING_BYTES];
-        encode(effect - 'a', values, data);
+        encode(TUNING_INDEX(effect), values, data);
         result = nvs_set_blob(handle, key, data, sizeof(data));
         if (result == ESP_OK) {
             result = nvs_commit(handle);
@@ -153,7 +154,7 @@ esp_err_t effect_tuning_write(char effect, const uint8_t *data, size_t size)
     if (!ota_try_claim()) {
         return ESP_ERR_INVALID_STATE;
     }
-    const unsigned index = effect - 'a';
+    const unsigned index = TUNING_INDEX(effect);
     float values[EFFECT_TUNING_SLOTS];
     memcpy(values, active[index], sizeof(values));
     esp_err_t result = ESP_OK;

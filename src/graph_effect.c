@@ -20,7 +20,8 @@ typedef struct {
 #include "ring_topology_data.h"
 
 enum {
-    ECHO_COUNT = 3, SPARK_COUNT = 16, SPARK_PATH_HISTORY = 3,
+    ECHO_COUNT = 3, SPARK_COUNT = 16, SPARK_PATH_HISTORY = 3, ASTEROID_COUNT = 5,
+    WEAVE_THREADS = 3, WEAVE_HUES = 72,
     REVERSE = 0x80, NO_DISTANCE = 1000, SOUND_HISTORY = 64,
 };
 
@@ -36,7 +37,43 @@ typedef struct {
     float distance, strength;
 } spark_t;
 
+typedef struct {
+    uint8_t trace[GRAPH_RINGS][GRAPH_PIXELS];
+    uint8_t surface, route, step, life_scale;
+    bool turn_at_node, fading;
+    unsigned age, fade_frames;
+    float hue;
+} weave_thread_t;
+
+typedef struct {
+    spatial_point_t axis, target;
+    float azimuth, sound, impulse;
+    bool beacon;
+} spotlight_t;
+
+typedef struct {
+    uint8_t route[2];
+    bool active;
+    float distance, strength;
+} asteroid_t;
+
+typedef struct {
+    float angle, velocity;
+    uint8_t route[2];
+} pendulum_t;
+
+typedef struct {
+    float volume, rotation_volume, rotation, flash, impulse, clap_speed;
+    unsigned flash_wait, clap_wait, forward_frames;
+    bool forward, clap_forward;
+} equator_t;
+
+typedef struct {
+    float phase, level;
+} spectral_ring_t;
+
 _Static_assert(NODE_COUNT <= 8, "Spark routes store visited junctions in one byte");
+_Static_assert((int)GRAPH_RINGS == (int)AUDIO_BANDS, "Each spectral ring needs one frequency band");
 
 static struct {
     graph_effect_kind_t kind;
@@ -46,13 +83,16 @@ static struct {
     echo_t echoes[ECHO_COUNT];
     spark_t sparks[SPARK_COUNT];
     uint8_t bands[AUDIO_BANDS];
-    uint8_t trace[GRAPH_RINGS][GRAPH_PIXELS];
+    weave_thread_t threads[WEAVE_THREADS];
+    spotlight_t spotlight;
+    asteroid_t asteroids[ASTEROID_COUNT];
     float links[SURFACE_COUNT][ARC_COUNT];
     uint8_t history[SOUND_HISTORY];
     uint8_t history_color[SOUND_HISTORY];
-    unsigned write_head, route_surface, route_claps;
-    uint8_t route[2];
-    bool turn_at_node;
+    unsigned write_head;
+    pendulum_t pendulum;
+    equator_t equator;
+    spectral_ring_t spectral_rings[GRAPH_RINGS];
     float travel, pending_impact;
 } effect;
 
@@ -408,7 +448,7 @@ static void start_spark(float strength)
     }
 }
 
-static unsigned spark_arc_length(uint8_t route)
+static unsigned route_span(uint8_t route)
 {
     // Use the same distance between nodes on both surfaces.
     return arc_length(&GRAPH_ARCS[SURFACE_OUTER][route & ~REVERSE]) + 1;
@@ -428,18 +468,18 @@ static void tick_sparks(uint8_t sound)
         }
         spark->distance += TUNING(SPARKS_BASE_SPEED) + TUNING(SPARKS_SOUND_SPEED_GAIN) * spark->strength;
         if (spark->arrived) {
-            if (spark->distance >= spark_arc_length(spark->path[0]) + spark_reach()) {
+            if (spark->distance >= route_span(spark->path[0]) + spark_reach()) {
                 spark->count = 0;
             }
             continue;
         }
-        while (spark->distance >= spark_arc_length(spark->path[0])) {
+        while (spark->distance >= route_span(spark->path[0])) {
             const uint8_t previous = spark->path[0];
             const graph_arc_t *arc = &GRAPH_ARCS[SURFACE_OUTER][previous & ~REVERSE];
             const unsigned node = previous & REVERSE ? arc->start : arc->end;
             if (node == NODE_TOP) {
                 // Render the peak even when this step would have overshot it.
-                spark->distance = spark_arc_length(previous);
+                spark->distance = route_span(previous);
                 spark->arrived = true;
                 break;
             }
@@ -449,7 +489,7 @@ static void tick_sparks(uint8_t sound)
                 spark->count = 0;
                 break;
             }
-            spark->distance -= spark_arc_length(previous);
+            spark->distance -= route_span(previous);
             memmove(spark->path + 1, spark->path, sizeof(spark->path) - 1);
             spark->path[0] = next;
             if (spark->count < SPARK_PATH_HISTORY) {
@@ -471,35 +511,37 @@ static void tick_sparks(uint8_t sound)
     }
 }
 
-static uint8_t spark_profile(float behind)
+static uint8_t route_light_profile(float behind, float head_width, float trail_length)
 {
-    const float head = clamp(1.0f - fabsf(behind) / TUNING(SPARKS_HEAD_WIDTH));
-    const float trail = behind < 0.0f ? 0.0f : 0.68f * clamp(1.0f - behind / TUNING(SPARKS_TRAIL_LENGTH));
+    const float head = clamp(1.0f - fabsf(behind) / head_width);
+    const float trail = behind < 0.0f ? 0.0f : 0.68f * clamp(1.0f - behind / trail_length);
     return (uint8_t)(255.0f * fmaxf(head, trail));
 }
 
-static void mark_spark(uint8_t mask[GRAPH_RINGS][GRAPH_PIXELS], graph_pixel_t pixel, uint8_t level)
+static void mark_route_light(uint8_t mask[GRAPH_RINGS][GRAPH_PIXELS], graph_pixel_t pixel, uint8_t level)
 {
     if (pixel.ring != UINT8_MAX && level > mask[pixel.ring][pixel.pixel]) {
         mask[pixel.ring][pixel.pixel] = level;
     }
 }
 
-static void render_spark_arc(uint8_t mask[GRAPH_RINGS][GRAPH_PIXELS], uint8_t route, float distance)
+static void render_route_light(uint8_t mask[GRAPH_RINGS][GRAPH_PIXELS], uint8_t route, float distance,
+                               float head_width, float trail_length)
 {
     const unsigned arc_index = route & ~REVERSE;
-    const unsigned span = spark_arc_length(route);
+    const unsigned span = route_span(route);
     const bool reverse = route & REVERSE;
     for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
         const graph_arc_t *arc = &GRAPH_ARCS[surface][arc_index];
         const unsigned start = reverse ? arc->end : arc->start;
         const unsigned end = reverse ? arc->start : arc->end;
-        mark_spark(mask, GRAPH_CENTERS[surface][start], spark_profile(distance));
-        mark_spark(mask, GRAPH_CENTERS[surface][end], spark_profile(distance - span));
+        mark_route_light(mask, GRAPH_CENTERS[surface][start], route_light_profile(distance, head_width, trail_length));
+        mark_route_light(mask, GRAPH_CENTERS[surface][end], route_light_profile(distance - span, head_width, trail_length));
         const unsigned last = arc_length(arc) - 1;
         for (unsigned k = 0; k <= last; ++k) {
             const float offset = 1.0f + (float)k * (span - 2) / last;
-            mark_spark(mask, arc_pixel(arc, reverse ? last - k : k), spark_profile(distance - offset));
+            mark_route_light(mask, arc_pixel(arc, reverse ? last - k : k),
+                             route_light_profile(distance - offset, head_width, trail_length));
         }
     }
 }
@@ -518,13 +560,13 @@ static void render_sparks(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
         for (unsigned a = 0; a < spark->count; ++a) {
             const uint8_t route = spark->path[a];
             if (a > 0) {
-                const unsigned span = spark_arc_length(route);
+                const unsigned span = route_span(route);
                 if (distance >= spark_reach()) {
                     break;
                 }
                 distance += span;
             }
-            render_spark_arc(mask, route, distance);
+            render_route_light(mask, route, distance, TUNING(SPARKS_HEAD_WIDTH), TUNING(SPARKS_TRAIL_LENGTH));
         }
         const float brightness = TUNING(SPARKS_SPARK_GLOW) *
             (TUNING(SPARKS_BASE_GLOW) + TUNING(SPARKS_SOUND_GLOW) * spark->strength);
@@ -541,26 +583,26 @@ static void render_sparks(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     }
 }
 
-static const graph_arc_t *route_arc(uint8_t route)
+static const graph_arc_t *route_arc(unsigned surface, uint8_t route)
 {
-    return &GRAPH_ARCS[effect.route_surface][route & ~REVERSE];
+    return &GRAPH_ARCS[surface][route & ~REVERSE];
 }
 
-static graph_pixel_t route_pixel(uint8_t route, unsigned step)
+static graph_pixel_t route_pixel(unsigned surface, uint8_t route, unsigned step)
 {
-    const graph_arc_t *arc = route_arc(route);
+    const graph_arc_t *arc = route_arc(surface, route);
     return arc_pixel(arc, route & REVERSE ? arc_length(arc) - 1 - step : step);
 }
 
-static unsigned route_end(uint8_t route)
+static unsigned route_end(unsigned surface, uint8_t route)
 {
-    const graph_arc_t *arc = route_arc(route);
+    const graph_arc_t *arc = route_arc(surface, route);
     return route & REVERSE ? arc->start : arc->end;
 }
 
-static unsigned outgoing_routes(unsigned node, uint8_t routes[ARC_COUNT])
+static unsigned outgoing_routes(unsigned surface, unsigned node, uint8_t routes[ARC_COUNT])
 {
-    const graph_arc_t *arcs = GRAPH_ARCS[effect.route_surface];
+    const graph_arc_t *arcs = GRAPH_ARCS[surface];
     unsigned count = 0;
     for (unsigned a = 0; a < ARC_COUNT; ++a) {
         if (arcs[a].start == node) {
@@ -572,72 +614,261 @@ static unsigned outgoing_routes(unsigned node, uint8_t routes[ARC_COUNT])
     return count;
 }
 
-static uint8_t next_thread(uint8_t incoming, bool switch_ring)
+static void weave_cross_junction(weave_thread_t *thread, bool switch_ring)
 {
+    const unsigned node = route_end(thread->surface, thread->route);
+    const unsigned ring = route_arc(thread->surface, thread->route)->ring;
+    thread->surface = (thread->surface + 1) % SURFACE_COUNT;
+
     uint8_t routes[ARC_COUNT];
-    const unsigned count = outgoing_routes(route_end(incoming), routes);
-    const unsigned offset = random_value() % count;
-    const unsigned ring = route_arc(incoming)->ring;
+    const unsigned count = outgoing_routes(thread->surface, node, routes);
+    unsigned matching = 0;
     for (unsigned i = 0; i < count; ++i) {
-        const uint8_t candidate = routes[(i + offset) % count];
-        if (candidate != (incoming ^ REVERSE) && (route_arc(candidate)->ring != ring) == switch_ring) {
-            return candidate;
+        const uint8_t candidate = routes[i];
+        if ((route_arc(thread->surface, candidate)->ring != ring) == switch_ring) {
+            routes[matching++] = candidate;
         }
     }
-    return routes[offset];
+    thread->route = routes[random_value() % (matching ? matching : count)];
+    thread->step = 0;
+    thread->turn_at_node = false;
+}
+
+static float weave_birth_hue(unsigned index)
+{
+    if (TUNING(WEAVE_RANDOM_COLORS) < 0.5f) {
+        const float hues[WEAVE_THREADS] = {TUNING(WEAVE_HUE_1), TUNING(WEAVE_HUE_2), TUNING(WEAVE_HUE_3)};
+        return hues[index];
+    }
+
+    // Keep new colors distinct from those of the other threads and this slot's previous color.
+    const unsigned start = random_value() % WEAVE_HUES;
+    for (unsigned offset = 0; offset < WEAVE_HUES; ++offset) {
+        const float hue = (start + offset) % WEAVE_HUES * (360.0f / WEAVE_HUES);
+        bool distinct = true;
+        for (unsigned i = 0; i < WEAVE_THREADS; ++i) {
+            const weave_thread_t *other = &effect.threads[i];
+            const float difference = fabsf(other->hue - hue);
+            if (other->life_scale && fminf(difference, 360.0f - difference) < 40.0f) {
+                distinct = false;
+                break;
+            }
+        }
+        if (distinct) {
+            return hue;
+        }
+    }
+    return start * (360.0f / WEAVE_HUES);
+}
+
+static void start_weave_thread(unsigned index, unsigned surface, unsigned arc)
+{
+    weave_thread_t *thread = &effect.threads[index];
+    const float hue = weave_birth_hue(index);
+    *thread = (weave_thread_t){
+        .surface = surface,
+        .route = arc | ((random_value() & 1U) ? REVERSE : 0),
+        .life_scale = 80 + random_value() % 41,
+        .hue = hue,
+    };
+}
+
+static void reset_weave(void)
+{
+    const unsigned surface = random_value() % SURFACE_COUNT;
+    const unsigned start = random_value() % ARC_COUNT;
+    for (unsigned i = 0; i < WEAVE_THREADS; ++i) {
+        start_weave_thread(i, (surface + i) % SURFACE_COUNT, (start + i * (ARC_COUNT / WEAVE_THREADS)) % ARC_COUNT);
+    }
+}
+
+static void restart_weave_thread(unsigned index)
+{
+    const unsigned surface = random_value() % SURFACE_COUNT;
+    const unsigned arc = random_value() % ARC_COUNT;
+    start_weave_thread(index, surface, arc);
+}
+
+static void tick_weave_thread(unsigned index, unsigned steps, unsigned hold)
+{
+    weave_thread_t *thread = &effect.threads[index];
+    if (!thread->life_scale) {
+        restart_weave_thread(index);
+    }
+    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            thread->trace[ring][pixel] = thread->trace[ring][pixel] * hold / 256U;
+        }
+    }
+    if (thread->fading) {
+        if (++thread->fade_frames >= TUNING(WEAVE_FADE_TICKS)) {
+            restart_weave_thread(index);
+        }
+        return;
+    }
+
+    ++thread->age;
+    const float lifetime = TUNING(WEAVE_LIFETIME_TICKS) * thread->life_scale / 100.0f;
+    for (unsigned i = 0; i < steps; ++i) {
+        if (thread->step >= arc_length(route_arc(thread->surface, thread->route))) {
+            if (lifetime > 0.0f && thread->age >= lifetime) {
+                thread->fading = true;
+                return;
+            }
+            const bool cross = thread->turn_at_node ||
+                               random_value() % 65536 < 65536.0f * TUNING(WEAVE_CROSS_CHANCE);
+            weave_cross_junction(thread, cross);
+        }
+        const graph_pixel_t p = route_pixel(thread->surface, thread->route, thread->step++);
+        thread->trace[p.ring][p.pixel] = 255 - (steps - 1 - i) * (unsigned)TUNING(WEAVE_STEP_FADE);
+    }
 }
 
 static void tick_weave(void)
 {
-    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
-        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
-            effect.trace[ring][pixel] = effect.trace[ring][pixel] * (unsigned)TUNING(WEAVE_TRAIL_HOLD) / 256U;
-        }
-    }
+    const unsigned active = TUNING(WEAVE_THREAD_COUNT);
     const unsigned steps = effect.sound > TUNING(WEAVE_SOUND_THRESHOLD) ?
                            TUNING(WEAVE_SOUND_STEPS) : TUNING(WEAVE_IDLE_STEPS);
-    for (unsigned i = 0; i < steps; ++i) {
-        uint8_t route = effect.route[0];
-        if (effect.travel >= arc_length(route_arc(route))) {
-            const bool cross = effect.turn_at_node || random_value() % 65536 < 65536.0f * TUNING(WEAVE_CROSS_CHANCE);
-            route = next_thread(route, cross);
-            effect.route[0] = route;
-            effect.travel = 0.0f;
-            effect.turn_at_node = false;
+    const unsigned hold = TUNING(WEAVE_TRAIL_HOLD);
+    for (unsigned i = 0; i < WEAVE_THREADS; ++i) {
+        weave_thread_t *thread = &effect.threads[i];
+        if (i < active) {
+            tick_weave_thread(i, steps, hold);
+        } else if (thread->life_scale) {
+            memset(thread, 0, sizeof(*thread));
         }
-        const graph_pixel_t p = route_pixel(route, (unsigned)effect.travel);
-        effect.trace[p.ring][p.pixel] = 255 - (steps - 1 - i) * (unsigned)TUNING(WEAVE_STEP_FADE);
-        effect.travel += 1.0f;
     }
+}
+
+static ws2815_pixel_t hue_color(float hue, float saturation)
+{
+    static const uint8_t color_wheel[7][3] = {
+        {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 1, 1}, {0, 0, 1}, {1, 0, 1}, {1, 0, 0},
+    };
+    const float position = hue / 60.0f;
+    const unsigned sector = (unsigned)position % 6;
+    const float mix = position - (unsigned)position;
+    uint8_t rgb[3];
+    for (unsigned channel = 0; channel < 3; ++channel) {
+        const float value = color_wheel[sector][channel] * (1.0f - mix) + color_wheel[sector + 1][channel] * mix;
+        rgb[channel] = 130.0f * (1.0f - saturation + value * saturation);
+    }
+    return (ws2815_pixel_t){.red = rgb[0], .green = rgb[1], .blue = rgb[2]};
 }
 
 static void render_weave(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
 {
-    static const uint8_t colors[][3] = {{14, 83, 131}, {121, 29, 95}, {19, 120, 73}};
-    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
-        for (unsigned i = 0; i < GRAPH_PIXELS; ++i) {
-            const float value = effect.trace[ring][i] / 255.0f;
-            const float shine = clamp((value - TUNING(WEAVE_HEAD_THRESHOLD)) * 3.8f) * TUNING(WEAVE_HEAD_GLOW);
-            light(frame, (graph_pixel_t){ring, i}, colors[ring][0] * value + shine,
-                  colors[ring][1] * value + shine, colors[ring][2] * value + shine);
+    const unsigned active = TUNING(WEAVE_THREAD_COUNT);
+    for (unsigned i = 0; i < active; ++i) {
+        const weave_thread_t *thread = &effect.threads[i];
+        const ws2815_pixel_t color = hue_color(thread->hue, TUNING(WEAVE_SATURATION));
+        const float fade = thread->fading ?
+                           clamp(1.0f - thread->fade_frames / fmaxf(1.0f, TUNING(WEAVE_FADE_TICKS))) : 1.0f;
+        for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+            for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+                const uint8_t trace = thread->trace[ring][pixel];
+                if (trace) {
+                    const float value = trace / 255.0f;
+                    const float shine = clamp((value - TUNING(WEAVE_HEAD_THRESHOLD)) * 3.8f) * TUNING(WEAVE_HEAD_GLOW);
+                    light(frame, (graph_pixel_t){ring, pixel}, (color.red * value + shine) * fade,
+                          (color.green * value + shine) * fade, (color.blue * value + shine) * fade);
+                }
+            }
         }
     }
 }
 
-static void render_eclipse(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+static float spotlight_dot(spatial_point_t first, spatial_point_t second)
 {
-    const float dx = 0.85f * cosf(effect.phase);
-    const float dy = 0.85f * sinf(effect.phase);
-    const float edge = TUNING(ECLIPSE_SHADOW_EDGE) - TUNING(ECLIPSE_SOUND_SHADOW) * effect.fill;
+    return first.x * second.x + first.y * second.y + first.z * second.z;
+}
+
+static spatial_point_t spotlight_direction(float azimuth, float elevation)
+{
+    const float horizontal = cosf(elevation);
+    return (spatial_point_t){horizontal * cosf(azimuth), horizontal * sinf(azimuth), sinf(elevation)};
+}
+
+static spatial_point_t spotlight_target(spatial_point_t axis)
+{
+    spatial_point_t target;
+    do {
+        const float azimuth = (random_value() & 0xffff) * (6.2831853f / 65536.0f);
+        const float z = (random_value() & 0xffff) / 32768.0f - 1.0f;
+        const float horizontal = sqrtf(1.0f - z * z);
+        target = (spatial_point_t){horizontal * cosf(azimuth), horizontal * sinf(azimuth), z};
+    } while (fabsf(spotlight_dot(axis, target)) > 0.97f);
+    return target;
+}
+
+static void tick_spotlight(uint8_t sound)
+{
+    spotlight_t *spot = &effect.spotlight;
+    const float volume = fmaxf(0.0f, (sound / 255.0f - 0.035f) / 0.965f);
+    const float level = clamp(fmaxf(volume, spot->impulse) * TUNING(SPOTLIGHT_SOUND_GAIN));
+    const float response = TUNING(SPOTLIGHT_RESPONSE);
+    spot->sound += (level - spot->sound) * (level > spot->sound ? response : 0.42f * response);
+    spot->impulse *= 0.72f;
+
+    const float step = TUNING(SPOTLIGHT_ROTATION_STEP);
+    if (TUNING(SPOTLIGHT_MOTION_MODE) >= 0.5f) {
+        if (!spot->beacon) {
+            spot->azimuth = atan2f(spot->axis.y, spot->axis.x);
+        }
+        spot->azimuth += step;
+        if (spot->azimuth >= 6.2831853f) {
+            spot->azimuth -= 6.2831853f;
+        }
+        const float wanted = TUNING(SPOTLIGHT_BEACON_ELEVATION) * (3.1415927f / 180.0f);
+        const float elevation = asinf(fminf(1.0f, fmaxf(-1.0f, spot->axis.z)));
+        spot->axis = spotlight_direction(spot->azimuth, elevation + fmaxf(-step, fminf(step, wanted - elevation)));
+        spot->beacon = true;
+        return;
+    }
+
+    if (spot->beacon) {
+        spot->target = spotlight_target(spot->axis);
+        spot->beacon = false;
+    }
+    const float cosine = fminf(1.0f, fmaxf(-1.0f, spotlight_dot(spot->axis, spot->target)));
+    const float angle = acosf(cosine);
+    if (angle <= step) {
+        spot->axis = spot->target;
+        spot->target = spotlight_target(spot->axis);
+    } else {
+        // Move at constant angular speed along the great circle toward the target.
+        const float sine = sinf(angle);
+        const float first = sinf(angle - step) / sine;
+        const float second = sinf(step) / sine;
+        spot->axis = (spatial_point_t){spot->axis.x * first + spot->target.x * second,
+                                     spot->axis.y * first + spot->target.y * second,
+                                     spot->axis.z * first + spot->target.z * second};
+        const float inverse_length = 1.0f / sqrtf(spotlight_dot(spot->axis, spot->axis));
+        spot->axis.x *= inverse_length;
+        spot->axis.y *= inverse_length;
+        spot->axis.z *= inverse_length;
+    }
+}
+
+static void render_spotlight(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    const spotlight_t *spot = &effect.spotlight;
+    const float quiet = TUNING(SPOTLIGHT_QUIET_DIAMETER);
+    const float diameter = quiet + (TUNING(SPOTLIGHT_SOUND_DIAMETER) - quiet) * spot->sound;
+    const float cutoff = cosf(diameter * (3.1415927f / 360.0f));
+    const float slope = 1.0f / (1.0f - cutoff);
+    const float falloff = TUNING(SPOTLIGHT_EDGE_FALLOFF);
+    const float peak = 132.0f * TUNING(SPOTLIGHT_BEAM_GLOW) * (0.20f + 0.80f * spot->sound);
     for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
         const spatial_point_t *points = spatial_ring_points(ring);
         for (unsigned i = 0; i < GRAPH_PIXELS; ++i) {
-            const float distance = dx * points[i].x + dy * points[i].y + TUNING(ECLIPSE_TILT) * points[i].z - edge;
-            const float corona = glow(distance, TUNING(ECLIPSE_CORONA_WIDTH)) * TUNING(ECLIPSE_CORONA_GLOW);
-            const float sun = clamp(distance * 2.0f) * TUNING(ECLIPSE_DISC_GLOW);
-            const float white = effect.accent * corona * TUNING(ECLIPSE_FLASH_GLOW);
-            light(frame, (graph_pixel_t){ring, i}, 28.0f * sun + 125.0f * corona + white,
-                  12.0f * sun + 62.0f * corona + white, 3.0f * sun + 9.0f * corona + white);
+            const float cosine = spotlight_dot(spot->axis, points[i]);
+            if (cosine <= cutoff) {
+                continue;
+            }
+            const float radial = clamp((cosine - cutoff) * slope);
+            const float brightness = peak * radial * (1.0f - falloff * (1.0f - radial));
+            light(frame, (graph_pixel_t){ring, i}, brightness, 0.90f * brightness, 0.72f * brightness);
         }
     }
 }
@@ -656,8 +887,118 @@ static void add_constellation(void)
     effect.links[start / ARC_COUNT][start % ARC_COUNT] = 1.0f;
 }
 
+static uint8_t route_between(unsigned start, unsigned end)
+{
+    for (unsigned i = 0; i < ARC_COUNT; ++i) {
+        const graph_arc_t *arc = &GRAPH_ARCS[SURFACE_OUTER][i];
+        if (arc->start == start && arc->end == end) {
+            return i;
+        }
+        if (arc->end == start && arc->start == end) {
+            return i | REVERSE;
+        }
+    }
+    return UINT8_MAX;
+}
+
+static void start_asteroid(float strength)
+{
+    static const unsigned EQUATOR[] = {NODE_YELLOW, NODE_VIOLET, NODE_GREEN, NODE_CYAN};
+    for (unsigned i = 0; i < ASTEROID_COUNT; ++i) {
+        asteroid_t *asteroid = &effect.asteroids[i];
+        if (!asteroid->active) {
+            const unsigned node = EQUATOR[random_value() % (sizeof(EQUATOR) / sizeof(EQUATOR[0]))];
+            const uint8_t upper = route_between(NODE_TOP, node);
+            const uint8_t lower = route_between(node, NODE_BOTTOM);
+            if (upper != UINT8_MAX && lower != UINT8_MAX) {
+                *asteroid = (asteroid_t){.route = {upper, lower}, .active = true, .distance = -1.0f, .strength = strength};
+            }
+            return;
+        }
+    }
+}
+
+static const float ASTEROID_HEAD_WIDTH = 3.0f;
+
+static void tick_asteroids(void)
+{
+    const float speed = TUNING(STARS_ASTEROID_SPEED);
+    const float tail = fmaxf(ASTEROID_HEAD_WIDTH, TUNING(STARS_ASTEROID_TRAIL));
+    for (unsigned i = 0; i < ASTEROID_COUNT; ++i) {
+        asteroid_t *asteroid = &effect.asteroids[i];
+        if (!asteroid->active) {
+            continue;
+        }
+        const float end = route_span(asteroid->route[0]) + route_span(asteroid->route[1]);
+        if (asteroid->distance < 0.0f) {
+            asteroid->distance = 0.0f;
+        } else {
+            const float next = asteroid->distance + speed * (0.82f + 0.55f * asteroid->strength);
+            asteroid->distance = asteroid->distance < end && next > end ? end : next;
+            if (asteroid->distance >= end + tail) {
+                asteroid->active = false;
+            }
+        }
+    }
+}
+
+static void render_asteroids(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    const float tail = TUNING(STARS_ASTEROID_TRAIL);
+    uint8_t mask[GRAPH_RINGS][GRAPH_PIXELS];
+    for (unsigned i = 0; i < ASTEROID_COUNT; ++i) {
+        const asteroid_t *asteroid = &effect.asteroids[i];
+        if (!asteroid->active || asteroid->distance < 0.0f) {
+            continue;
+        }
+        memset(mask, 0, sizeof(mask));
+        render_route_light(mask, asteroid->route[0], asteroid->distance, ASTEROID_HEAD_WIDTH, tail);
+        render_route_light(mask, asteroid->route[1], asteroid->distance - route_span(asteroid->route[0]),
+                           ASTEROID_HEAD_WIDTH, tail);
+        const float strength = TUNING(STARS_ASTEROID_GLOW) * (0.55f + 0.45f * asteroid->strength);
+        for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+            for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+                if (mask[ring][pixel]) {
+                    const float level = mask[ring][pixel] / 255.0f;
+                    const float glow = strength * level;
+                    light(frame, (graph_pixel_t){ring, pixel}, 196.0f * glow, (104.0f + 60.0f * level) * glow,
+                          (21.0f + 104.0f * level) * glow);
+                }
+            }
+        }
+    }
+}
+
+static void tick_constellations(uint8_t sound)
+{
+    const float decay = 1.0f / TUNING(STARS_LIFE_TICKS);
+    for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
+        for (unsigned i = 0; i < ARC_COUNT; ++i) {
+            effect.links[surface][i] = fmaxf(0.0f, effect.links[surface][i] - decay);
+        }
+    }
+    if (every(TUNING(STARS_IDLE_INTERVAL))) {
+        add_constellation();
+    }
+
+    tick_asteroids();
+    const float gate = TUNING(STARS_SOUND_THRESHOLD);
+    const float level = clamp((sound / 255.0f - gate) / (1.0f - gate));
+    effect.accent = fmaxf(effect.accent, 0.72f * clamp(2.0f * level));
+    if (level == 0.0f) {
+        effect.spawn = 0.0f;
+    } else {
+        effect.spawn += TUNING(STARS_SOUND_SPAWN) * clamp(2.0f * level);
+        if (effect.spawn >= 1.0f) {
+            effect.spawn -= 1.0f;
+            start_asteroid(sound / 255.0f);
+        }
+    }
+}
+
 static void render_constellations(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
 {
+    const float flash = effect.accent * TUNING(STARS_FLASH_GAIN);
     for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
         for (unsigned i = 0; i < ARC_COUNT; ++i) {
             const graph_arc_t *arc = &GRAPH_ARCS[surface][i];
@@ -668,8 +1009,10 @@ static void render_constellations(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS
             const float center = star * TUNING(STARS_STAR_GLOW);
             const float node = star * TUNING(STARS_NODE_GLOW);
             const unsigned middle = 4 + (i * 11 + surface * 7) % (length - 8);
-            light(frame, arc_pixel(arc, middle), 27.0f * center, 31.0f * center, 54.0f * center);
-            light(frame, arc_pixel(arc, 0), 11.0f * node, 15.0f * node, 22.0f * node);
+            light(frame, arc_pixel(arc, middle), 27.0f * center + 112.0f * flash,
+                  31.0f * center + 120.0f * flash, 54.0f * center + 143.0f * flash);
+            light(frame, arc_pixel(arc, 0), 11.0f * node + 27.0f * flash,
+                  15.0f * node + 32.0f * flash, 22.0f * node + 42.0f * flash);
             const float life = effect.links[surface][i];
             if (life == 0) {
                 continue;
@@ -731,53 +1074,262 @@ static void render_imprint(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     }
 }
 
-static void pendulum_routes(unsigned pivot)
+static const float PENDULUM_LIMIT = 1.5707963f;
+
+static void reset_pendulum(void)
 {
     uint8_t routes[ARC_COUNT];
-    const unsigned count = outgoing_routes(pivot, routes);
-    const unsigned start = random_value() % count;
-    effect.route[0] = routes[start];
-    for (unsigned i = 1; i < count; ++i) {
-        const uint8_t candidate = routes[(start + i) % count];
-        if (route_arc(candidate)->ring != route_arc(effect.route[0])->ring) {
-            effect.route[1] = candidate;
-            break;
+    const unsigned count = outgoing_routes(SURFACE_OUTER, NODE_BOTTOM, routes);
+    const uint8_t first = routes[random_value() % count];
+    const unsigned ring = route_arc(SURFACE_OUTER, first)->ring;
+    for (unsigned i = 0; i < count; ++i) {
+        if (routes[i] != first && route_arc(SURFACE_OUTER, routes[i])->ring == ring) {
+            effect.pendulum.route[0] = first;
+            effect.pendulum.route[1] = routes[i];
+            return;
         }
     }
 }
 
+static float pendulum_energy(const pendulum_t *pendulum, float frequency)
+{
+    const float speed = pendulum->velocity / frequency;
+    return 1.0f - cosf(pendulum->angle) + 0.5f * speed * speed;
+}
+
+static void pendulum_set_energy(pendulum_t *pendulum, float frequency, float energy)
+{
+    const float potential = 1.0f - cosf(pendulum->angle);
+    const float speed = frequency * sqrtf(2.0f * fmaxf(0.0f, energy - potential));
+    const float direction = pendulum->velocity == 0.0f ? -pendulum->angle : pendulum->velocity;
+    pendulum->velocity = direction < 0.0f ? -speed : speed;
+}
+
+static void pendulum_accent(uint8_t strength)
+{
+    pendulum_t *pendulum = &effect.pendulum;
+    const float frequency = TUNING(PENDULUM_IDLE_STEP);
+    const float amplitude = acosf(1.0f - clamp(pendulum_energy(pendulum, frequency)));
+    const float boost = PENDULUM_LIMIT * TUNING(PENDULUM_CLAP_RANGE) * (strength / 64.0f);
+    const float target = fminf(PENDULUM_LIMIT, amplitude + boost);
+    pendulum_set_energy(pendulum, frequency, 1.0f - cosf(target));
+}
+
 static void tick_pendulum(void)
 {
-    const float next = effect.phase + TUNING(PENDULUM_IDLE_STEP) + TUNING(PENDULUM_SOUND_STEP) * effect.sound;
-    if (effect.turn_at_node &&
-        ((effect.phase < 1.571f && next >= 1.571f) || (effect.phase < 4.712f && next >= 4.712f))) {
-        const unsigned side = next < 3.142f ? 0 : 1;
-        pendulum_routes(route_end(effect.route[side]));
-        effect.turn_at_node = false;
-        effect.phase = 0.0f;
-        effect.fill = TUNING(PENDULUM_SWITCH_RANGE);
-        return;
-    }
-    effect.phase = next >= 6.2831853f ? next - 6.2831853f : next;
+    pendulum_t *pendulum = &effect.pendulum;
+    const float frequency = TUNING(PENDULUM_IDLE_STEP);
     const float idle = TUNING(PENDULUM_IDLE_RANGE);
-    effect.fill = effect.turn_at_node ? 1.0f : idle + (effect.fill - idle) * TUNING(PENDULUM_RANGE_HOLD);
+    const float range = idle + (1.0f - idle) * clamp(TUNING(PENDULUM_SOUND_DRIVE) * effect.sound);
+    const float sustained_energy = 1.0f - cosf(range * PENDULUM_LIMIT);
+    const float excess = fmaxf(0.0f, pendulum_energy(pendulum, frequency) - sustained_energy);
+    pendulum_set_energy(pendulum, frequency, clamp(sustained_energy + excess * TUNING(PENDULUM_RANGE_HOLD)));
+
+    // Integrate angular acceleration from gravity. Sound changes the energy at the current position.
+    const float half_gravity = 0.5f * frequency * frequency;
+    pendulum->velocity -= half_gravity * sinf(pendulum->angle);
+    pendulum->angle += pendulum->velocity;
+    if (fabsf(pendulum->angle) > PENDULUM_LIMIT) {
+        pendulum->angle = copysignf(PENDULUM_LIMIT, pendulum->angle);
+        pendulum->velocity = 0.0f;
+    } else {
+        pendulum->velocity -= half_gravity * sinf(pendulum->angle);
+    }
 }
 
 static void render_pendulum(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
 {
-    const float travel = sinf(effect.phase) * effect.fill;
-    const float direction = cosf(effect.phase);
-    const float tail = TUNING(PENDULUM_TRAIL_OFFSET) * direction;
-    for (unsigned side = 0; side < 2; ++side) {
-        const uint8_t route = effect.route[side];
-        const unsigned length = arc_length(route_arc(route));
-        for (unsigned i = 0; i < length; ++i) {
-            const float p = (side == 0 ? 1.0f : -1.0f) * i / (length - 1);
-            const float core = glow(p - travel, TUNING(PENDULUM_CORE_WIDTH));
-            const float trace = glow(p - travel + tail, TUNING(PENDULUM_TRAIL_WIDTH)) * (1.0f - core) * TUNING(PENDULUM_TRAIL_GLOW);
-            light(frame, route_pixel(route, i), 116.0f * core * TUNING(PENDULUM_CORE_GLOW) + 20.0f * trace,
-                  143.0f * core * TUNING(PENDULUM_CORE_GLOW) + 75.0f * trace,
-                  155.0f * core * TUNING(PENDULUM_CORE_GLOW) + 99.0f * trace);
+    const pendulum_t *pendulum = &effect.pendulum;
+    const float travel = pendulum->angle / PENDULUM_LIMIT;
+    const float velocity = pendulum->velocity / (1.4142136f * TUNING(PENDULUM_IDLE_STEP));
+    const float tail = TUNING(PENDULUM_TRAIL_OFFSET) * fmaxf(-1.0f, fminf(1.0f, velocity));
+    for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
+        for (unsigned side = 0; side < 2; ++side) {
+            const uint8_t route = pendulum->route[side];
+            const unsigned length = arc_length(route_arc(surface, route));
+            for (unsigned i = 0; i < length; ++i) {
+                const float p = (side == 0 ? 1.0f : -1.0f) * i / (length - 1);
+                const float core = glow(p - travel, TUNING(PENDULUM_CORE_WIDTH));
+                const float trace = glow(p - travel + tail, TUNING(PENDULUM_TRAIL_WIDTH)) * (1.0f - core) *
+                                    TUNING(PENDULUM_TRAIL_GLOW);
+                light(frame, route_pixel(surface, route, i), 116.0f * core * TUNING(PENDULUM_CORE_GLOW) + 20.0f * trace,
+                      143.0f * core * TUNING(PENDULUM_CORE_GLOW) + 75.0f * trace,
+                      155.0f * core * TUNING(PENDULUM_CORE_GLOW) + 99.0f * trace);
+            }
+        }
+    }
+}
+
+static void tick_equator(uint8_t sound)
+{
+    enum { CLAP_DIRECTION_FRAMES = 32, FORWARD_CONFIRM_FRAMES = 3 };
+    equator_t *equator = &effect.equator;
+    const float raw = sound / 255.0f;
+    const float continuous = clamp(raw * TUNING(EQUATOR_VOLUME_GAIN));
+    const float level = fmaxf(continuous, equator->impulse);
+    equator->volume += (level - equator->volume) * (level > equator->volume ? 0.27f : 0.095f);
+
+    const float quiet = TUNING(EQUATOR_QUIET_ROTATION);
+    const float sound_speed = TUNING(EQUATOR_SOUND_ROTATION);
+    if (equator->impulse > 0.0f) {
+        const float limit = fmaxf(quiet, sound_speed);
+        const float previous = equator->clap_wait ? equator->clap_speed : quiet;
+        const float kick = (limit - quiet) * (0.23f + 0.77f * equator->impulse);
+        equator->clap_speed = fminf(limit, fmaxf(previous, fabsf(equator->rotation)) + kick);
+        equator->clap_forward = equator->rotation == 0.0f ? equator->forward : equator->rotation > 0.0f;
+        equator->clap_wait = CLAP_DIRECTION_FRAMES;
+        equator->forward_frames = 0;
+    }
+
+    float target;
+    if (equator->clap_wait) {
+        // The microphone's RMS envelope still includes the clap after the impulse event.
+        equator->rotation_volume *= 0.905f;
+        target = equator->clap_forward ? equator->clap_speed : -equator->clap_speed;
+        equator->clap_speed = quiet + (equator->clap_speed - quiet) * 0.93f;
+        --equator->clap_wait;
+    } else {
+        equator->rotation_volume += (continuous - equator->rotation_volume) *
+                                     (continuous > equator->rotation_volume ? 0.27f : 0.095f);
+        const float threshold = TUNING(EQUATOR_REVERSE_THRESHOLD);
+        if (continuous >= threshold && equator->rotation_volume >= threshold) {
+            if (!equator->forward && ++equator->forward_frames >= FORWARD_CONFIRM_FRAMES) {
+                equator->forward = true;
+            }
+        } else {
+            equator->forward_frames = 0;
+            if (equator->rotation_volume < 0.60f * threshold) {
+                equator->forward = false;
+            }
+        }
+        target = equator->forward ? quiet + (sound_speed - quiet) * equator->rotation_volume : -quiet;
+    }
+    equator->rotation += (target - equator->rotation) * TUNING(EQUATOR_ROTATION_RESPONSE);
+    effect.phase += equator->rotation;
+    if (effect.phase < 0.0f) {
+        effect.phase += 6.2831853f;
+    } else if (effect.phase >= 6.2831853f) {
+        effect.phase -= 6.2831853f;
+    }
+
+    equator->flash *= TUNING(EQUATOR_FLASH_HOLD);
+    if (equator->flash_wait) {
+        --equator->flash_wait;
+    }
+    const float loud = TUNING(EQUATOR_LOUD_THRESHOLD);
+    const float flash_impulse = equator->impulse * 64.0f >= TUNING(EQUATOR_CLAP_THRESHOLD) ? equator->impulse : 0.0f;
+    if (!equator->flash_wait && (flash_impulse > 0.0f || raw >= loud)) {
+        const float strength = fmaxf(flash_impulse, clamp((raw - loud) / (1.0f - loud)));
+        equator->flash = 0.52f + 0.48f * strength;
+        equator->flash_wait = TUNING(EQUATOR_FLASH_INTERVAL);
+    }
+    equator->impulse = 0.0f;
+}
+
+static void render_equator(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    enum { HORIZONTAL_RING = 2 };
+    const equator_t *equator = &effect.equator;
+    const float quiet = TUNING(EQUATOR_QUIET_GLOW);
+    const float brightness = quiet + (TUNING(EQUATOR_SOUND_GLOW) - quiet) * equator->volume;
+    const unsigned lobes = TUNING(EQUATOR_LOBES);
+    const float sharpness = TUNING(EQUATOR_PATTERN_SHARPNESS);
+    const float color_offset = TUNING(EQUATOR_COLOR_OFFSET) * (6.2831853f / 360.0f);
+    for (unsigned i = 0; i < GRAPH_PIXELS; ++i) {
+        const float angle = RING_ANGLES[HORIZONTAL_RING][i] * (6.2831853f / 65536.0f) - effect.phase;
+        const float wave = 0.5f + 0.5f * cosf(lobes * angle);
+        const float crest = wave * (1.0f - sharpness * (1.0f - wave)) * brightness;
+        const float palette = 0.5f + 0.5f * cosf(angle + color_offset);
+        const float cyan = crest * (1.0f - palette);
+        const float violet = crest * palette;
+        const float highlight = 0.5f + 0.5f * cosf(lobes * angle - 1.2f);
+        const float gold = highlight * highlight * highlight * highlight * 0.36f * brightness;
+        light(frame, (graph_pixel_t){HORIZONTAL_RING, i}, 8.0f * cyan + 91.0f * violet + 155.0f * gold,
+              124.0f * cyan + 19.0f * violet + 83.0f * gold, 133.0f * cyan + 144.0f * violet + 11.0f * gold);
+    }
+
+    if (equator->flash < 0.002f) {
+        return;
+    }
+    const float start = TUNING(EQUATOR_POLE_START);
+    const float brightness_flash = equator->flash * TUNING(EQUATOR_POLE_GLOW);
+    for (unsigned ring = 0; ring < HORIZONTAL_RING; ++ring) {
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            const float height = RING_HEIGHTS[ring][pixel] / (float)OUTER_RADIUS;
+            const float cap = clamp((fabsf(height) - start) / (1.0f - start));
+            if (cap > 0.0f) {
+                const float glow = cap * (0.35f + 0.65f * cap) * brightness_flash;
+                if (height > 0.0f) {
+                    light(frame, (graph_pixel_t){ring, pixel}, 245.0f * glow, 201.0f * glow, 131.0f * glow);
+                } else {
+                    light(frame, (graph_pixel_t){ring, pixel}, 112.0f * glow, 185.0f * glow, 245.0f * glow);
+                }
+            }
+        }
+    }
+}
+
+static void tick_spectral_rings(const uint8_t bands[AUDIO_BANDS], uint8_t idle_speed, uint8_t sound_speed)
+{
+    const float idle[GRAPH_RINGS] = {TUNING(SPECTRAL_RINGS_BASS_ROTATION), TUNING(SPECTRAL_RINGS_MID_ROTATION),
+                                    TUNING(SPECTRAL_RINGS_TREBLE_ROTATION)};
+    const float gain[GRAPH_RINGS] = {TUNING(SPECTRAL_RINGS_BASS_GAIN), TUNING(SPECTRAL_RINGS_MID_GAIN),
+                                    TUNING(SPECTRAL_RINGS_TREBLE_GAIN)};
+    const float gate = TUNING(SPECTRAL_RINGS_BAND_GATE);
+    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+        spectral_ring_t *state = &effect.spectral_rings[ring];
+        const float input = clamp((bands[ring] / 255.0f - gate) * gain[ring] / (1.0f - gate));
+        const float response = input > state->level ? TUNING(SPECTRAL_RINGS_ATTACK) : TUNING(SPECTRAL_RINGS_RELEASE);
+        state->level += (input - state->level) * response;
+        const float speed = idle_speed + ((float)sound_speed - idle_speed) * state->level;
+        state->phase += (idle[ring] + TUNING(SPECTRAL_RINGS_SOUND_ROTATION) * state->level) * speed / 100.0f;
+        if (state->phase >= 6.2831853f) {
+            state->phase -= 6.2831853f;
+        }
+    }
+}
+
+static bool spectral_ring_is_inner(unsigned ring, unsigned pixel)
+{
+    // The calibrated inner runs end at LED 183, 191 and 96 respectively.
+    static const unsigned first[GRAPH_RINGS] = {96, 97, 0};
+    static const unsigned last[GRAPH_RINGS] = {183, 191, 96};
+    return pixel >= first[ring] && pixel <= last[ring];
+}
+
+static ws2815_pixel_t spectral_ring_pattern(float angle, float brightness, ws2815_pixel_t core, ws2815_pixel_t tail)
+{
+    const float wave = (unsigned)TUNING(SPECTRAL_RINGS_LOBES) * angle;
+    const float crest = 0.5f + 0.5f * cosf(wave);
+    const float body = brightness * crest * (1.0f - TUNING(SPECTRAL_RINGS_SHARPNESS) * (1.0f - crest));
+    const float shifted = 0.5f + 0.5f * cosf(wave - 1.15f);
+    const float trail = brightness * TUNING(SPECTRAL_RINGS_TRAIL_GLOW) * shifted * shifted * shifted;
+    return (ws2815_pixel_t){fminf(255.0f, core.red * body + tail.red * trail),
+                           fminf(255.0f, core.green * body + tail.green * trail),
+                           fminf(255.0f, core.blue * body + tail.blue * trail)};
+}
+
+static void render_spectral_rings(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    static const float hues[GRAPH_RINGS] = {29.0f, 176.0f, 276.0f};
+    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+        const spectral_ring_t *state = &effect.spectral_rings[ring];
+        const float quiet = TUNING(SPECTRAL_RINGS_QUIET_GLOW);
+        const float brightness = quiet + (TUNING(SPECTRAL_RINGS_SOUND_GLOW) - quiet) * state->level;
+        const ws2815_pixel_t core = hue_color(hues[ring], 0.90f);
+        const ws2815_pixel_t tail = hue_color(hues[ring] + TUNING(SPECTRAL_RINGS_HUE_SHIFT), 0.85f);
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            const float angle = RING_ANGLES[ring][pixel] * (6.2831853f / 65536.0f) + 0.6f * ring;
+            const float offset = spectral_ring_is_inner(ring, pixel) ? state->phase : -state->phase;
+            ws2815_pixel_t color = spectral_ring_pattern(angle + offset, brightness, core, tail);
+            if (ring == 2 && pixel == 97) {
+                // One wired address illuminates both LEDs. Use the brighter of the two passes.
+                const ws2815_pixel_t inner = spectral_ring_pattern(angle + state->phase, brightness, core, tail);
+                if (inner.red + inner.green + inner.blue > color.red + color.green + color.blue) {
+                    color = inner;
+                }
+            }
+            light(frame, (graph_pixel_t){ring, pixel}, color.red, color.green, color.blue);
         }
     }
 }
@@ -790,14 +1342,16 @@ void graph_effect_reset(graph_effect_kind_t kind, uint32_t seed)
     if (kind == GRAPH_ECHO) {
         start_echo(TUNING(ECHO_START_STRENGTH));
     } else if (kind == GRAPH_WEAVE) {
-        effect.route_surface = random_value() % SURFACE_COUNT;
-        effect.route[0] = random_value() % ARC_COUNT;
+        reset_weave();
+    } else if (kind == GRAPH_SPOTLIGHT) {
+        effect.spotlight.axis = (spatial_point_t){1.0f, 0.0f, 0.0f};
+        effect.spotlight.target = spotlight_target(effect.spotlight.axis);
     } else if (kind == GRAPH_CONSTELLATIONS) {
         add_constellation();
     } else if (kind == GRAPH_PENDULUM) {
-        effect.route_surface = random_value() % SURFACE_COUNT;
-        effect.fill = TUNING(PENDULUM_IDLE_RANGE);
-        pendulum_routes(NODE_BOTTOM);
+        reset_pendulum();
+    } else if (kind == GRAPH_EQUATOR) {
+        effect.equator.rotation = -TUNING(EQUATOR_QUIET_ROTATION);
     }
 }
 
@@ -820,33 +1374,39 @@ void graph_effect_accent(uint8_t strength)
     case GRAPH_POLES:
         effect.travel = 0.0f;
         break;
-    case GRAPH_ECLIPSE:
+    case GRAPH_SPOTLIGHT:
+        effect.spotlight.impulse = fmaxf(effect.spotlight.impulse, strength / 64.0f);
+        break;
     case GRAPH_COMPASS:
         break;
     case GRAPH_WEAVE:
-        effect.turn_at_node = true;
+        for (unsigned i = 0; i < (unsigned)TUNING(WEAVE_THREAD_COUNT); ++i) {
+            effect.threads[i].turn_at_node = true;
+        }
         break;
     case GRAPH_CONSTELLATIONS:
         add_constellation();
+        start_asteroid(clamp(strength / 64.0f));
         break;
     case GRAPH_IMPRINT:
         effect.pending_impact = effect.accent;
         break;
     case GRAPH_PENDULUM:
-        effect.fill = clamp(effect.fill + TUNING(PENDULUM_CLAP_RANGE) * effect.accent);
-        if (TUNING(PENDULUM_CLAPS_TO_SWITCH) >= 1 && ++effect.route_claps >= (unsigned)TUNING(PENDULUM_CLAPS_TO_SWITCH)) {
-            effect.route_claps = 0;
-            effect.turn_at_node = true;
-        }
+        pendulum_accent(strength);
+        break;
+    case GRAPH_EQUATOR:
+        effect.equator.impulse = fmaxf(effect.equator.impulse, strength / 64.0f);
+        break;
+    case GRAPH_SPECTRAL_RINGS:
         break;
     }
 }
 
-void graph_effect_tick(uint8_t sound, const uint8_t bands[AUDIO_BANDS])
+void graph_effect_tick(uint8_t sound, const uint8_t bands[AUDIO_BANDS], uint8_t idle_speed, uint8_t sound_speed)
 {
     ++effect.frame;
     effect.sound += (sound / 255.0f - effect.sound) * 0.095f;
-    effect.accent *= 0.90f;
+    effect.accent *= effect.kind == GRAPH_CONSTELLATIONS ? TUNING(STARS_FLASH_HOLD) : 0.90f;
     switch (effect.kind) {
     case GRAPH_ECHO:
         for (unsigned i = 0; i < ECHO_COUNT; ++i) {
@@ -894,24 +1454,11 @@ void graph_effect_tick(uint8_t sound, const uint8_t bands[AUDIO_BANDS])
     case GRAPH_WEAVE:
         tick_weave();
         break;
-    case GRAPH_ECLIPSE:
-        effect.fill += (effect.sound - effect.fill) * TUNING(ECLIPSE_RESPONSE);
-        effect.phase += TUNING(ECLIPSE_ROTATION_STEP) + TUNING(ECLIPSE_SOUND_ROTATION) * effect.sound;
-        if (effect.phase >= 6.2831853f) {
-            effect.phase -= 6.2831853f;
-        }
+    case GRAPH_SPOTLIGHT:
+        tick_spotlight(sound);
         break;
     case GRAPH_CONSTELLATIONS:
-        for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
-            for (unsigned i = 0; i < ARC_COUNT; ++i) {
-                if (effect.links[surface][i] != 0) {
-                    effect.links[surface][i] = fmaxf(0.0f, effect.links[surface][i] - 1.0f / TUNING(STARS_LIFE_TICKS));
-                }
-            }
-        }
-        if (every(TUNING(STARS_IDLE_INTERVAL))) {
-            add_constellation();
-        }
+        tick_constellations(sound);
         break;
     case GRAPH_COMPASS:
         memcpy(effect.bands, bands, sizeof(effect.bands));
@@ -938,6 +1485,12 @@ void graph_effect_tick(uint8_t sound, const uint8_t bands[AUDIO_BANDS])
     case GRAPH_PENDULUM:
         tick_pendulum();
         break;
+    case GRAPH_EQUATOR:
+        tick_equator(sound);
+        break;
+    case GRAPH_SPECTRAL_RINGS:
+        tick_spectral_rings(bands, idle_speed, sound_speed);
+        break;
     }
 }
 
@@ -951,10 +1504,16 @@ void graph_effect_render(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     case GRAPH_BREATH: render_breath(frame); break;
     case GRAPH_SPARKS: render_sparks(frame); break;
     case GRAPH_WEAVE: render_weave(frame); break;
-    case GRAPH_ECLIPSE: render_eclipse(frame); break;
-    case GRAPH_CONSTELLATIONS: render_constellations(frame); break;
+    case GRAPH_SPOTLIGHT: render_spotlight(frame); break;
+    case GRAPH_CONSTELLATIONS:
+        render_constellations(frame);
+        graph_join_frame(frame, false);
+        render_asteroids(frame);
+        break;
     case GRAPH_COMPASS: render_compass(frame); break;
     case GRAPH_IMPRINT: render_imprint(frame); break;
     case GRAPH_PENDULUM: render_pendulum(frame); break;
+    case GRAPH_EQUATOR: render_equator(frame); break;
+    case GRAPH_SPECTRAL_RINGS: render_spectral_rings(frame); break;
     }
 }

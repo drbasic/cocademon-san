@@ -14,7 +14,8 @@ CONFIG_UUID = "be235a81-9a8d-4af3-b38a-6458817f0007"
 DEFAULT_FILE = Path(__file__).resolve().parent.parent / "effects.json"
 TUNING_CATALOG = DEFAULT_FILE.parent / "src" / "effect_tuning.def"
 VERSION = 1
-EFFECTS = "arofegdustznjiy"
+EFFECTS = "arofegdustznjiyqS"
+SUPPORTED_EFFECT_ORDERS = tuple(EFFECTS[:count] for count in range(15, len(EFFECTS) + 1))
 PARAMETERS = {
     "idle_brightness": (0, 200),
     "sound_brightness": (0, 200),
@@ -32,7 +33,7 @@ TUNING_FORMAT = struct.Struct("<BH16f")
 
 
 def load_tuning_catalog():
-    row = re.compile(r"TUNE\('([a-z])',\s*(\d+),\s*\w+,\s*(\w+),\s*([^,]+),\s*([^,]+),\s*([^,)]+)\)")
+    row = re.compile(r"TUNE\('([A-Za-z])',\s*(\d+),\s*\w+,\s*(\w+),\s*([^,]+),\s*([^,]+),\s*([^,)]+)\)")
     catalog = {effect: {} for effect in EFFECTS}
     for line in TUNING_CATALOG.read_text(encoding="utf-8").splitlines():
         if not line.startswith("TUNE("):
@@ -68,11 +69,13 @@ def encode(config):
     if type(config["version"]) is not int or config["version"] != VERSION:
         raise ValueError(f"Ожидается версия настроек {VERSION}")
     effects = config["effects"]
-    if not isinstance(effects, dict) or set(effects) != set(EFFECTS):
+    order = next((order for order in SUPPORTED_EFFECT_ORDERS
+                  if isinstance(effects, dict) and effects.keys() == set(order)), None)
+    if order is None:
         raise ValueError(f"В файле должны быть все эффекты: {', '.join(EFFECTS)}")
 
     data = bytearray([VERSION])
-    for effect in EFFECTS:
+    for effect in order:
         values = effects[effect]
         if not isinstance(values, dict) or set(values) != PARAMETERS.keys():
             raise ValueError(f"Эффект {effect}: требуются поля {', '.join(PARAMETERS)}")
@@ -84,10 +87,11 @@ def encode(config):
 
 
 def decode(data):
-    if len(data) != 1 + len(EFFECTS) * RECORD_SIZE or data[0] != VERSION:
+    order = next((order for order in SUPPORTED_EFFECT_ORDERS if len(data) == 1 + len(order) * RECORD_SIZE), None)
+    if order is None or data[0] != VERSION:
         raise ValueError("Плата вернула настройки неизвестного формата")
     effects = {}
-    for index, effect in enumerate(EFFECTS):
+    for index, effect in enumerate(order):
         offset = 1 + index * RECORD_SIZE
         if data[offset] != ord(effect):
             raise ValueError("Плата вернула неизвестный порядок эффектов")
@@ -177,12 +181,12 @@ async def transfer(address, payload=None, tuning_writes=None, read_all=False):
                      if client.services.get_characteristic(uuid) is not None}
         if tuning_writes.keys() - available:
             raise ValueError("Расширенные параметры на плате недоступны. Проверьте версию прошивки и список сервисов BLE.")
-        if read_all and available and available != set(EFFECTS):
-            raise ValueError("Плата вернула неполный каталог параметров эффектов")
         if payload is not None:
             await client.write_gatt_char(CONFIG_UUID, payload, response=True)
         common = bytes(await client.read_gatt_char(CONFIG_UUID))
-        if payload is not None and len(payload) != 3 + len(PARAMETERS) and common != payload:
+        if read_all and available and available != decode(common)["effects"].keys():
+            raise ValueError("Плата вернула неполный каталог параметров эффектов")
+        if payload is not None and len(payload) != 3 + len(PARAMETERS) and common[:len(payload)] != payload:
             raise ValueError("Плата вернула настройки, отличные от отправленных")
         tuning = {}
         for effect in EFFECTS:
@@ -225,6 +229,8 @@ def main():
             packets = {args.effect: encode_tuning(args.effect, extras)} if extras else {}
             common, updated = asyncio.run(transfer(args.address, payload, packets))
             config = decode(common)
+            if args.effect not in config["effects"]:
+                raise ValueError(f"Эффект {args.effect} отсутствует в прошивке платы")
             current = config["effects"][args.effect]
             if any(current[name] != value for name, value in changes.items()):
                 raise ValueError("Плата вернула параметры, отличные от отправленных")
