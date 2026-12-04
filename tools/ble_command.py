@@ -13,6 +13,7 @@ MICROPHONE_UUID = "be235a81-9a8d-4af3-b38a-6458817f0004"
 SENSITIVITY_UUID = "be235a81-9a8d-4af3-b38a-6458817f0005"
 VOICE_UUID = "be235a81-9a8d-4af3-b38a-6458817f0006"
 FRAME_STATS_UUID = "be235a81-9a8d-4af3-b38a-6458817f0021"
+LOG_HISTORY_UUID = "be235a81-9a8d-4af3-b38a-6458817f0041"
 SENSITIVITY_STEPS = {"mic-up": b"+", "mic-down": b"-"}
 
 
@@ -26,6 +27,12 @@ async def send(payload: bytes | None, description: str) -> None:
         raise SystemExit("Cocademon-BLE не найден")
 
     async with BleakClient(device, timeout=15) as client:
+        if description == "logs":
+            if client.services.get_characteristic(LOG_HISTORY_UUID) is None:
+                raise SystemExit("Журнал BLE недоступен в списке характеристик платы")
+            data = await client.read_gatt_char(LOG_HISTORY_UUID)
+            print(data.decode("utf-8", errors="replace").rstrip(" \n") or "Журнал пуст")
+            return
         if description == "fps":
             first = await client.read_gatt_char(FRAME_STATS_UUID)
             await asyncio.sleep(3)
@@ -123,12 +130,13 @@ if __name__ == "__main__":
     commands.add_parser("sensitivity", help="Прочитать текущую ступень чувствительности")
     commands.add_parser("points", help="Считать адреса всех точек ручного режима")
     commands.add_parser("fps", help="Измерить частоту завершённых кадров эффекта за три секунды")
+    commands.add_parser("logs", help="Прочитать последние записи журнала платы")
     led = commands.add_parser("led", help="Задать цвет одного светодиода")
     led.add_argument("ring", type=int, choices=(1, 2, 3))
     led.add_argument("pixel", type=int, metavar="LED")
     led.add_argument("color", type=rgb, metavar="RRGGBB")
     args = parser.parse_args()
-    if args.command in ("points", "mic", "mic-voice", "sensitivity", "fps"):
+    if args.command in ("points", "mic", "mic-voice", "sensitivity", "fps", "logs"):
         payload = None
         description = args.command
     elif args.command in SENSITIVITY_STEPS:

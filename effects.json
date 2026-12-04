@@ -42,11 +42,11 @@
       "blue": 100
     },
     "e": {
-      "idle_brightness": 100,
-      "sound_brightness": 100,
+      "idle_brightness": 75,
+      "sound_brightness": 130,
       "idle_speed": 100,
       "sound_speed": 100,
-      "accent": 100,
+      "accent": 180,
       "red": 100,
       "green": 100,
       "blue": 100
@@ -72,8 +72,8 @@
       "blue": 100
     },
     "u": {
-      "idle_brightness": 100,
-      "sound_brightness": 100,
+      "idle_brightness": 20,
+      "sound_brightness": 40,
       "idle_speed": 100,
       "sound_speed": 100,
       "accent": 100,
@@ -253,14 +253,14 @@
       "sound_gain": 3
     },
     "e": {
-      "wave_width": 9,
-      "distance_loss": 0.027,
+      "wave_width": 13,
+      "distance_loss": 0.016,
       "color_shift": 0.05,
-      "travel_speed": 1.8,
+      "travel_speed": 1.65,
       "sound_travel": 1.2,
       "lifetime": 130,
-      "idle_interval": 105,
-      "idle_strength": 0.38,
+      "idle_interval": 35,
+      "idle_strength": 0.32,
       "start_strength": 0.55,
       "white_red": 125,
       "white_green": 110,
@@ -315,6 +315,7 @@
       "base_speed": 0.65,
       "sound_speed_gain": 2.8,
       "switch_chance": 0.55,
+      "idle_interval": 70,
       "sound_spawn": 0.24,
       "spark_glow": 1,
       "sound_threshold": 0.14,

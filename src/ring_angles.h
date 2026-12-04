@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 // Angle in one unsigned turn; axes are shared by the three perpendicular rings.
-// Fits use camera measurements from each surface and interpolate hidden LEDs.
+// Camera estimates retained for addresses outside the manually calibrated arcs.
 static const uint16_t RING_ANGLES[3][200] = {
     { // Ring 1
         50992, 51638, 52283, 52929, 53575, 54221, 54867, 55513, 56159, 56805,

@@ -5,6 +5,7 @@
 
 #include "ble.h"
 #include "esp_timer.h"
+#include "graph_effect.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -59,6 +60,7 @@ static bool sample_ready;
 static bool playing;
 static bool still_pending;
 static bool progress_visible;
+static bool blue_visible;
 static unsigned generation;
 
 static int64_t render_started;
@@ -73,7 +75,8 @@ static unsigned ring_load(const ws2815_pixel_t pixels[LED_STRIP_PIXELS], unsigne
     }
     // This address drives two physical LEDs on the assembled horizontal ring.
     if (ring == HORIZONTAL_RING) {
-        load += pixels[97].red + pixels[97].green + pixels[97].blue;
+        const ws2815_pixel_t paired = pixels[graph_horizontal_shared_pixel()];
+        load += paired.red + paired.green + paired.blue;
     }
     return load;
 }
@@ -147,7 +150,7 @@ static void compose_frames(void *arg)
     unsigned active_generation = 0;
     for (;;) {
         xSemaphoreTake(sample_lock, portMAX_DELAY);
-        if (progress_visible || !sample_ready || (!playing && !still_pending)) {
+        if (progress_visible || blue_visible || !sample_ready || (!playing && !still_pending)) {
             xSemaphoreGive(sample_lock);
             show_at = 0;
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -318,12 +321,55 @@ esp_err_t led_output_show_strip(unsigned ring, const ws2815_pixel_t pixels[LED_S
 
 static const ws2815_pixel_t black_strip[LED_STRIP_PIXELS];
 
+void led_output_set_blue(bool visible)
+{
+    enum { BLUE_LEVEL = 32 };
+    _Static_assert(BLUE_LEVEL * (LED_STRIP_COUNT * LED_STRIP_PIXELS + 1) <= EFFECT_PWM_BUDGET,
+                   "BLE flash must stay within the power limit");
+    static ws2815_pixel_t blue_strip[LED_STRIP_PIXELS];
+    for (unsigned pixel = 0; pixel < LED_STRIP_PIXELS; ++pixel) {
+        blue_strip[pixel].blue = BLUE_LEVEL;
+    }
+    xSemaphoreTake(sample_lock, portMAX_DELAY);
+    if (blue_visible == visible || progress_visible) {
+        xSemaphoreGive(sample_lock);
+        return;
+    }
+    if (visible) {
+        blue_visible = true;
+        ++generation;
+    }
+    xSemaphoreGive(sample_lock);
+
+    xSemaphoreTake(output_idle, portMAX_DELAY);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned ring = 0; ring < LED_STRIP_COUNT; ++ring) {
+            const unsigned blue_load = BLUE_LEVEL * (LED_STRIP_PIXELS + (ring == HORIZONTAL_RING));
+            const bool brightens = visible ? blue_load > displayed_load[ring]
+                                           : displayed_load[ring] > blue_load;
+            if (brightens == (pass == 1)) {
+                const ws2815_pixel_t *pixels = visible ? blue_strip : displayed_pixels[ring];
+                ESP_ERROR_CHECK(ws2815_show(strip_pins[ring], pixels, LED_STRIP_PIXELS));
+            }
+        }
+    }
+    xSemaphoreGive(output_idle);
+    if (!visible) {
+        xSemaphoreTake(sample_lock, portMAX_DELAY);
+        blue_visible = false;
+        ++generation;
+        xSemaphoreGive(sample_lock);
+        xTaskNotifyGive(compose_task);
+    }
+}
+
 void led_output_show_progress(const ws2815_pixel_t pixels[LED_STRIP_PIXELS])
 {
     xSemaphoreTake(sample_lock, portMAX_DELAY);
     const bool first = !progress_visible;
     if (first) {
         progress_visible = true;
+        blue_visible = false;
         ++generation;
     }
     xSemaphoreGive(sample_lock);

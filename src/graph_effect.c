@@ -5,6 +5,8 @@
 #include <string.h>
 
 #include "effect_tuning.h"
+#include "esp_timer.h"
+#include "orbit_effect.h"
 #include "ring_angles.h"
 #include "ring_heights.h"
 #include "spatial_effect.h"
@@ -59,7 +61,8 @@ typedef struct {
 
 typedef struct {
     float angle, velocity;
-    uint8_t route[2];
+    unsigned last_bottom_frame;
+    uint8_t route[2][2];
 } pendulum_t;
 
 typedef struct {
@@ -92,6 +95,8 @@ static struct {
     spotlight_t spotlight;
     asteroid_t asteroids[ASTEROID_COUNT];
     float links[SURFACE_COUNT][ARC_COUNT];
+    uint8_t star_offsets[SURFACE_COUNT][ARC_COUNT];
+    int64_t stars_started_at;
     uint8_t history[SOUND_HISTORY];
     uint8_t history_color[SOUND_HISTORY];
     unsigned write_head;
@@ -120,6 +125,23 @@ static graph_pixel_t arc_pixel(const graph_arc_t *arc, unsigned offset)
 {
     const int step = arc->last < arc->first ? -1 : 1;
     return (graph_pixel_t){arc->ring, arc->first + step * (int)offset};
+}
+
+uint16_t graph_ring_angle(unsigned ring, unsigned pixel)
+{
+    const uint16_t angle = CALIBRATED_ANGLES[ring][pixel];
+    return angle == UINT16_MAX ? RING_ANGLES[ring][pixel] : angle;
+}
+
+uint16_t graph_horizontal_sweep_angle(unsigned pixel)
+{
+    // The shared cyan junction is opposite the zero of the spatial axes.
+    return (uint16_t)(graph_ring_angle(HORIZONTAL_RING, pixel) - 32768);
+}
+
+unsigned graph_horizontal_shared_pixel(void)
+{
+    return GRAPH_CENTERS[SURFACE_OUTER][NODE_CYAN].pixel;
 }
 
 typedef struct {
@@ -372,7 +394,7 @@ static void render_poles(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
                 }
             }
             if (ring == HORIZONTAL_RING && (show_wave || show_flash)) {
-                const unsigned azimuth = RING_ANGLES[ring][pixel] & 0x7fff;
+                const unsigned azimuth = graph_ring_angle(ring, pixel) & 0x7fff;
                 const float spread = (azimuth <= 16384 ? azimuth : 32768 - azimuth) * (1.0f / 32768.0f);
                 if (show_wave) {
                     const float wave = glow_with_inverse_width(spread - age * 0.62f, wave_width) *
@@ -534,6 +556,10 @@ static void tick_sparks(uint8_t sound)
     const float level = clamp((sound / 255.0f - threshold) / (1.0f - threshold));
     if (level == 0.0f) {
         effect.spawn = 0.0f;
+        const unsigned interval = TUNING(SPARKS_IDLE_INTERVAL);
+        if (interval > 0 && (effect.frame == 1 || every(interval))) {
+            start_spark(0.0f);
+        }
     } else {
         effect.spawn += TUNING(SPARKS_SOUND_SPAWN) * level;
         if (effect.spawn >= 1.0f) {
@@ -890,7 +916,7 @@ static void render_spotlight(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     const float cutoff = cosf(diameter * (3.1415927f / 360.0f));
     const float slope = 1.0f / (1.0f - cutoff);
     const float falloff = TUNING(SPOTLIGHT_EDGE_FALLOFF);
-    const float peak = 132.0f * TUNING(SPOTLIGHT_BEAM_GLOW) * (0.20f + 0.80f * spot->sound);
+    const float glow = 132.0f * TUNING(SPOTLIGHT_BEAM_GLOW) * (0.20f + 0.80f * spot->sound);
     for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
         const spatial_point_t *points = spatial_ring_points(ring);
         for (unsigned i = 0; i < GRAPH_PIXELS; ++i) {
@@ -899,7 +925,10 @@ static void render_spotlight(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
                 continue;
             }
             const float radial = clamp((cosine - cutoff) * slope);
-            const float brightness = peak * radial * (1.0f - falloff * (1.0f - radial));
+            const float halo = fminf(255.0f, glow * radial * (1.0f - falloff * (1.0f - radial)));
+            const float core = clamp((radial - 0.8f) / 0.15f);
+            const float blend = core * core * (3.0f - 2.0f * core);
+            const float brightness = halo + (255.0f - halo) * blend;
             light(frame, (graph_pixel_t){ring, i}, brightness, 0.90f * brightness, 0.72f * brightness);
         }
     }
@@ -1001,8 +1030,28 @@ static void render_asteroids(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     }
 }
 
+enum { STARS_CYCLE_US = 30000000, STARS_TRANSITION_US = 1500000 };
+
+static void reset_stars(int64_t now)
+{
+    const bool replacing = effect.stars_started_at != 0;
+    effect.stars_started_at = now;
+    for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
+        for (unsigned arc = 0; arc < ARC_COUNT; ++arc) {
+            uint8_t *offset = &effect.star_offsets[surface][arc];
+            const unsigned length = arc_length(&GRAPH_ARCS[surface][arc]);
+            *offset = replacing ? (*offset + 1 + random_value() % (length - 1)) % length :
+                                  random_value() % length;
+        }
+    }
+}
+
 static void tick_constellations(uint8_t sound)
 {
+    const int64_t now = esp_timer_get_time();
+    if (now - effect.stars_started_at >= STARS_CYCLE_US) {
+        reset_stars(now);
+    }
     const float decay = 1.0f / TUNING(STARS_LIFE_TICKS);
     for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
         for (unsigned i = 0; i < ARC_COUNT; ++i) {
@@ -1030,21 +1079,24 @@ static void tick_constellations(uint8_t sound)
 
 static void render_constellations(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
 {
-    const float flash = effect.accent * TUNING(STARS_FLASH_GAIN);
+    const int64_t age = esp_timer_get_time() - effect.stars_started_at;
+    const float envelope = clamp(fminf(age, STARS_CYCLE_US - age) / STARS_TRANSITION_US);
+    const float flash = effect.accent * TUNING(STARS_FLASH_GAIN) * envelope;
     for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
         for (unsigned i = 0; i < ARC_COUNT; ++i) {
             const graph_arc_t *arc = &GRAPH_ARCS[surface][i];
             const unsigned length = arc_length(arc);
             const float phase = TUNING(STARS_TWINKLE_SPEED) * effect.frame + 2.7f * i + surface;
             const float floor = TUNING(STARS_STAR_FLOOR);
-            const float star = floor + (1.0f - floor) * (0.5f + 0.5f * sinf(phase));
-            const float center = star * TUNING(STARS_STAR_GLOW);
-            const float node = star * TUNING(STARS_NODE_GLOW);
-            const unsigned middle = 4 + (i * 11 + surface * 7) % (length - 8);
-            light(frame, arc_pixel(arc, middle), 27.0f * center + 112.0f * flash,
+            const unsigned offset = effect.star_offsets[surface][i];
+            const float twinkle = floor + (1.0f - floor) * (0.5f + 0.5f * sinf(phase));
+            const float center = twinkle * envelope * TUNING(STARS_STAR_GLOW);
+            const float companion = twinkle * envelope * TUNING(STARS_NODE_GLOW);
+            const unsigned secondary = (offset + length / 2) % length;
+            light(frame, arc_pixel(arc, offset), 27.0f * center + 112.0f * flash,
                   31.0f * center + 120.0f * flash, 54.0f * center + 143.0f * flash);
-            light(frame, arc_pixel(arc, 0), 11.0f * node + 27.0f * flash,
-                  15.0f * node + 32.0f * flash, 22.0f * node + 42.0f * flash);
+            light(frame, arc_pixel(arc, secondary), 11.0f * companion + 27.0f * flash,
+                  15.0f * companion + 32.0f * flash, 22.0f * companion + 42.0f * flash);
             const float life = effect.links[surface][i];
             if (life == 0) {
                 continue;
@@ -1102,7 +1154,7 @@ static void render_imprint(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     }
     for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
         for (unsigned i = 0; i < GRAPH_PIXELS; ++i) {
-            const unsigned angle = (uint16_t)(RING_ANGLES[ring][i] + ring * (unsigned)TUNING(IMPRINT_RING_OFFSET));
+            const unsigned angle = (uint16_t)(graph_ring_angle(ring, i) + ring * (unsigned)TUNING(IMPRINT_RING_OFFSET));
             const unsigned age = angle * history_ticks / 65536;
             const unsigned slot = (effect.write_head + SOUND_HISTORY - 1 - age) % SOUND_HISTORY;
             const float amount = (effect.history[slot] / 255.0f) * fade[age];
@@ -1115,7 +1167,7 @@ static void render_imprint(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     }
 }
 
-static const float PENDULUM_LIMIT = 1.5707963f;
+static const float PENDULUM_QUARTER_TURN = 1.5707963f;
 
 static void reset_pendulum(void)
 {
@@ -1123,11 +1175,26 @@ static void reset_pendulum(void)
     const unsigned count = outgoing_routes(SURFACE_OUTER, NODE_BOTTOM, routes);
     const uint8_t first = routes[random_value() % count];
     const unsigned ring = route_arc(SURFACE_OUTER, first)->ring;
+    unsigned side = 0;
     for (unsigned i = 0; i < count; ++i) {
-        if (routes[i] != first && route_arc(SURFACE_OUTER, routes[i])->ring == ring) {
-            effect.pendulum.route[0] = first;
-            effect.pendulum.route[1] = routes[i];
-            return;
+        const uint8_t lower = routes[i];
+        const graph_arc_t *arc = route_arc(SURFACE_OUTER, lower);
+        if (arc->ring != ring) {
+            continue;
+        }
+        const unsigned equator = lower & REVERSE ? arc->start : arc->end;
+        uint8_t continuations[ARC_COUNT];
+        const unsigned continuation_count = outgoing_routes(SURFACE_OUTER, equator, continuations);
+        for (unsigned j = 0; j < continuation_count; ++j) {
+            const uint8_t upper = continuations[j];
+            const graph_arc_t *next = route_arc(SURFACE_OUTER, upper);
+            const unsigned destination = upper & REVERSE ? next->start : next->end;
+            if (next->ring == ring && destination == NODE_TOP) {
+                effect.pendulum.route[side][0] = lower;
+                effect.pendulum.route[side][1] = upper;
+                ++side;
+                break;
+            }
         }
     }
 }
@@ -1150,38 +1217,47 @@ static void pendulum_accent(uint8_t strength)
 {
     pendulum_t *pendulum = &effect.pendulum;
     const float frequency = TUNING(PENDULUM_IDLE_STEP);
-    const float amplitude = acosf(1.0f - clamp(pendulum_energy(pendulum, frequency)));
-    const float boost = PENDULUM_LIMIT * TUNING(PENDULUM_CLAP_RANGE) * (strength / 64.0f);
-    const float target = fminf(PENDULUM_LIMIT, amplitude + boost);
-    pendulum_set_energy(pendulum, frequency, 1.0f - cosf(target));
+    const float boost = 3.0f * TUNING(PENDULUM_CLAP_RANGE) * clamp(strength / 64.0f);
+    pendulum_set_energy(pendulum, frequency, fminf(4.0f, pendulum_energy(pendulum, frequency) + boost));
+}
+
+static void update_pendulum_energy(pendulum_t *pendulum, float frequency)
+{
+    const float idle = TUNING(PENDULUM_IDLE_RANGE);
+    const float idle_energy = 1.0f - cosf(idle * PENDULUM_QUARTER_TURN);
+    const float drive = clamp(TUNING(PENDULUM_SOUND_DRIVE) * effect.sound);
+    const float target = idle_energy + (2.6f - idle_energy) * drive;
+    const unsigned elapsed = effect.frame - pendulum->last_bottom_frame;
+    const float excess = fmaxf(0.0f, pendulum_energy(pendulum, frequency) - target);
+    pendulum_set_energy(pendulum, frequency, target + excess * powf(TUNING(PENDULUM_RANGE_HOLD), elapsed));
+    pendulum->last_bottom_frame = effect.frame;
 }
 
 static void tick_pendulum(void)
 {
     pendulum_t *pendulum = &effect.pendulum;
     const float frequency = TUNING(PENDULUM_IDLE_STEP);
-    const float idle = TUNING(PENDULUM_IDLE_RANGE);
-    const float range = idle + (1.0f - idle) * clamp(TUNING(PENDULUM_SOUND_DRIVE) * effect.sound);
-    const float sustained_energy = 1.0f - cosf(range * PENDULUM_LIMIT);
-    const float excess = fmaxf(0.0f, pendulum_energy(pendulum, frequency) - sustained_energy);
-    pendulum_set_energy(pendulum, frequency, clamp(sustained_energy + excess * TUNING(PENDULUM_RANGE_HOLD)));
+    if (effect.frame == 1) {
+        update_pendulum_energy(pendulum, frequency);
+    }
 
-    // Integrate angular acceleration from gravity. Sound changes the energy at the current position.
+    // Between bottom crossings, gravity alone controls the motion unless sound adds a kick.
+    const float previous_angle = pendulum->angle;
     const float half_gravity = 0.5f * frequency * frequency;
     pendulum->velocity -= half_gravity * sinf(pendulum->angle);
-    pendulum->angle += pendulum->velocity;
-    if (fabsf(pendulum->angle) > PENDULUM_LIMIT) {
-        pendulum->angle = copysignf(PENDULUM_LIMIT, pendulum->angle);
-        pendulum->velocity = 0.0f;
-    } else {
-        pendulum->velocity -= half_gravity * sinf(pendulum->angle);
+    pendulum->angle = remainderf(pendulum->angle + pendulum->velocity, 4.0f * PENDULUM_QUARTER_TURN);
+    pendulum->velocity -= half_gravity * sinf(pendulum->angle);
+    if (fabsf(previous_angle) < PENDULUM_QUARTER_TURN &&
+        ((previous_angle < 0.0f && pendulum->angle >= 0.0f) ||
+         (previous_angle > 0.0f && pendulum->angle <= 0.0f))) {
+        update_pendulum_energy(pendulum, frequency);
     }
 }
 
 static void render_pendulum(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
 {
     const pendulum_t *pendulum = &effect.pendulum;
-    const float travel = pendulum->angle / PENDULUM_LIMIT;
+    const float travel = pendulum->angle / PENDULUM_QUARTER_TURN;
     const float velocity = pendulum->velocity / (1.4142136f * TUNING(PENDULUM_IDLE_STEP));
     const float tail = TUNING(PENDULUM_TRAIL_OFFSET) * fmaxf(-1.0f, fminf(1.0f, velocity));
     const float core_width = 1.0f / TUNING(PENDULUM_CORE_WIDTH);
@@ -1190,16 +1266,20 @@ static void render_pendulum(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     const float trail_glow = TUNING(PENDULUM_TRAIL_GLOW);
     for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
         for (unsigned side = 0; side < 2; ++side) {
-            const uint8_t route = pendulum->route[side];
-            const unsigned length = arc_length(route_arc(surface, route));
-            const float step = (side == 0 ? 1.0f : -1.0f) / (length - 1);
-            for (unsigned i = 0; i < length; ++i) {
-                const float p = i * step;
-                const float core = glow_with_inverse_width(p - travel, core_width);
-                const float trace = glow_with_inverse_width(p - travel + tail, trail_width) * (1.0f - core) * trail_glow;
-                if (core > 0.0f || trace > 0.0f) {
-                    light(frame, route_pixel(surface, route, i), 116.0f * core * core_glow + 20.0f * trace,
-                          143.0f * core * core_glow + 75.0f * trace, 155.0f * core * core_glow + 99.0f * trace);
+            const float direction = side == 0 ? 1.0f : -1.0f;
+            for (unsigned quarter = 0; quarter < 2; ++quarter) {
+                const uint8_t route = pendulum->route[side][quarter];
+                const unsigned length = arc_length(route_arc(surface, route));
+                for (unsigned i = 0; i < length; ++i) {
+                    const float position = direction * (quarter + i / (float)(length - 1));
+                    const float offset = remainderf(position - travel, 4.0f);
+                    const float core = glow_with_inverse_width(offset, core_width);
+                    const float trace = glow_with_inverse_width(remainderf(offset + tail, 4.0f), trail_width) *
+                                        (1.0f - core) * trail_glow;
+                    if (core > 0.0f || trace > 0.0f) {
+                        light(frame, route_pixel(surface, route, i), 116.0f * core * core_glow + 20.0f * trace,
+                              143.0f * core * core_glow + 75.0f * trace, 155.0f * core * core_glow + 99.0f * trace);
+                    }
                 }
             }
         }
@@ -1281,7 +1361,7 @@ static void render_equator(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     const float sharpness = TUNING(EQUATOR_PATTERN_SHARPNESS);
     const float color_offset = TUNING(EQUATOR_COLOR_OFFSET) * (6.2831853f / 360.0f);
     for (unsigned i = 0; i < GRAPH_PIXELS; ++i) {
-        const float angle = RING_ANGLES[HORIZONTAL_RING][i] * (6.2831853f / 65536.0f) - effect.phase;
+        const float angle = graph_ring_angle(HORIZONTAL_RING, i) * (6.2831853f / 65536.0f) - effect.phase;
         const float wave = 0.5f + 0.5f * cosf(lobes * angle);
         const float crest = wave * (1.0f - sharpness * (1.0f - wave)) * brightness;
         const float palette = 0.5f + 0.5f * cosf(angle + color_offset);
@@ -1337,10 +1417,7 @@ static void tick_spectral_rings(const uint8_t bands[AUDIO_BANDS], uint8_t idle_s
 
 static bool spectral_ring_is_inner(unsigned ring, unsigned pixel)
 {
-    // The calibrated inner runs end at LED 183, 191 and 96 respectively.
-    static const unsigned first[GRAPH_RINGS] = {96, 97, 0};
-    static const unsigned last[GRAPH_RINGS] = {183, 191, 96};
-    return pixel >= first[ring] && pixel <= last[ring];
+    return pixel >= INNER_BOUNDS[ring][0] && pixel <= INNER_BOUNDS[ring][1];
 }
 
 enum {
@@ -1423,10 +1500,10 @@ static void render_spectral_rings(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS
         const int phase = (int)(state->phase * angle_scale + 0.5f);
         const int ring_offset = (int)(0.6f * ring * angle_scale + 0.5f);
         for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
-            const int angle = RING_ANGLES[ring][pixel] + ring_offset;
+            const int angle = graph_ring_angle(ring, pixel) + ring_offset;
             const int offset = spectral_ring_is_inner(ring, pixel) ? phase : -phase;
             ws2815_pixel_t color = spectral_ring_pattern(samples, (angle + offset) * lobes, core, tail);
-            if (ring == 2 && pixel == 97) {
+            if (ring == HORIZONTAL_RING && pixel == graph_horizontal_shared_pixel()) {
                 // One wired address illuminates both LEDs. Use the brighter of the two passes.
                 const ws2815_pixel_t inner = spectral_ring_pattern(samples, (angle + phase) * lobes, core, tail);
                 if (inner.red + inner.green + inner.blue > color.red + color.green + color.blue) {
@@ -1463,13 +1540,16 @@ static uint8_t add_plane_channel(unsigned current, unsigned center, unsigned edg
     return value > 255 ? 255 : value;
 }
 
-static void add_plane_band(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS], int height, unsigned width,
+static void add_plane_band(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS], int height,
+                           unsigned front_width, unsigned tail_width,
                            ws2815_pixel_t center, ws2815_pixel_t edge, unsigned intensity)
 {
-    const unsigned core = width / 4;
+    const unsigned core = front_width / 4;
     for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
         for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
-            const unsigned distance = abs(RING_HEIGHTS[ring][pixel] - height);
+            const int offset = RING_HEIGHTS[ring][pixel] - height;
+            const unsigned width = offset < 0 && ring != HORIZONTAL_RING ? tail_width : front_width;
+            const unsigned distance = abs(offset);
             if (distance >= width) {
                 continue;
             }
@@ -1486,6 +1566,32 @@ static void add_plane_band(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS], int 
     }
 }
 
+static void keep_plane_equator_junctions(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
+        junction_color_t nodes[NODE_COUNT] = {0};
+        for (unsigned i = 0; i < ARC_COUNT; ++i) {
+            const graph_arc_t *arc = &GRAPH_ARCS[surface][i];
+            if (arc->ring == HORIZONTAL_RING) {
+                continue;
+            }
+            add_ray(&nodes[arc->start], frame[arc->ring][arc->first]);
+            add_ray(&nodes[arc->end], frame[arc->ring][arc->last]);
+        }
+        for (unsigned node = NODE_YELLOW; node < NODE_COUNT; ++node) {
+            const graph_pixel_t center = GRAPH_CENTERS[surface][node];
+            if (center.ring != HORIZONTAL_RING) {
+                continue;
+            }
+            // The center bridges the vertical arcs after the rest of the equator goes dark.
+            junction_color_t *junction = &nodes[node];
+            ws2815_pixel_t *pixel = &frame[center.ring][center.pixel];
+            add_ray(junction, *pixel);
+            *pixel = junction->strongest;
+        }
+    }
+}
+
 static void render_plane_sweep(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
 {
     const float travel = TUNING(PLANE_TRAVEL) * OUTER_RADIUS;
@@ -1494,7 +1600,7 @@ static void render_plane_sweep(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     const ws2815_pixel_t idle_color = hue_color(TUNING(PLANE_IDLE_HUE), 0.90f);
     if (idle_intensity > 0) {
         add_plane_band(frame, lroundf((2.0f * effect.phase - 1.0f) * travel),
-                       width, idle_color, idle_color, idle_intensity);
+                       width, width, idle_color, idle_color, idle_intensity);
     }
 
     const ws2815_pixel_t white = {255, 255, 255};
@@ -1503,9 +1609,11 @@ static void render_plane_sweep(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
         const plane_shot_t shot = effect.plane_shots[i];
         if (shot.active) {
             const int height = lroundf((2.0f * shot.progress * shot.progress - 1.0f) * travel);
-            add_plane_band(frame, height, width, white, edge, 255);
+            const unsigned tail_width = width + lroundf(2.0f * width * shot.progress);
+            add_plane_band(frame, height, width, tail_width, white, edge, 255);
         }
     }
+    keep_plane_equator_junctions(frame);
 }
 
 void graph_effect_reset(graph_effect_kind_t kind, uint32_t seed)
@@ -1521,6 +1629,7 @@ void graph_effect_reset(graph_effect_kind_t kind, uint32_t seed)
         effect.spotlight.axis = (spatial_point_t){1.0f, 0.0f, 0.0f};
         effect.spotlight.target = spotlight_target(effect.spotlight.axis);
     } else if (kind == GRAPH_CONSTELLATIONS) {
+        reset_stars(esp_timer_get_time());
         add_constellation();
     } else if (kind == GRAPH_PENDULUM) {
         reset_pendulum();

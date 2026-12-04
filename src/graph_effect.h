@@ -31,3 +31,6 @@ void graph_effect_tick(uint8_t sound, const uint8_t bands[AUDIO_BANDS], uint8_t 
                        float frame_ticks);
 void graph_effect_render(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS]);
 void graph_join_frame(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS], bool smooth_rays);
+uint16_t graph_ring_angle(unsigned ring, unsigned pixel);
+uint16_t graph_horizontal_sweep_angle(unsigned pixel);
+unsigned graph_horizontal_shared_pixel(void);

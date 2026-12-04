@@ -19,9 +19,9 @@
 #include "fire_effect.h"
 #include "graph_effect.h"
 #include "led_output.h"
+#include "log_history.h"
 #include "orbit_effect.h"
 #include "ota.h"
-#include "ring_angles.h"
 #include "ring_heights.h"
 #include "spatial_effect.h"
 
@@ -38,6 +38,8 @@ enum {
     INSPECT_REPEAT_DELAY_US = 300000,
     INSPECT_REPEAT_STEP_US = 70000,
     BUTTON_DEBOUNCE_US = 25000,
+    BLE_RESTART_HOLD_US = 1000000,
+    BLE_FLASH_US = 100000,
     BUTTON_POLL_MS = 5,
     CALIBRATION_MARKERS = 8,
     CALIBRATION_RING_US = 1500000,
@@ -47,16 +49,12 @@ enum {
     AUDIO_HEIGHT_STEP = 75,
     AUDIO_MODE_SETTLE_US = 250000,
     BASE_BRIGHTNESS = 24,
-    HORIZONTAL_INNER_PIXELS = 97,
 };
 
 _Static_assert(sizeof(RING_HEIGHTS) / sizeof(RING_HEIGHTS[0]) == STRIP_COUNT,
                "Height table must match the number of rings");
 _Static_assert(sizeof(RING_HEIGHTS[0]) / sizeof(RING_HEIGHTS[0][0]) == STRIP_PIXELS,
                "Height table must match the number of LEDs per ring");
-_Static_assert(sizeof(RING_ANGLES) / sizeof(RING_ANGLES[0]) == STRIP_COUNT &&
-               sizeof(RING_ANGLES[0]) / sizeof(RING_ANGLES[0][0]) == STRIP_PIXELS,
-               "Orbit angles must match the ring layout");
 _Static_assert((int)GRAPH_RINGS == (int)STRIP_COUNT && (int)GRAPH_PIXELS == (int)STRIP_PIXELS,
                "Graph effect must match the ring layout");
 
@@ -104,7 +102,7 @@ static const char COMMAND_HELP[] =
     "d = poles, u = breath, s = sparks, t = weave, z = spotlight, n = constellations, "
     "j = spectrum, i = imprint, y = pendulum, q = equator, S = spectral rings, H = sphere slice. "
     "Controls: c = calibration, w = running pixel, v = manual pixel, h = height sweep, "
-    "m = sound sweep, p = pause, b = power test, k = clap background, + and - = mic sensitivity, x = stop, ? = help";
+    "m = sound sweep, M = log microphone level, p = pause, b = power test, k = clap background, + and - = mic sensitivity, x = stop, ? = help";
 static const display_mode_t EFFECTS[] = {
     DISPLAY_AURORA, DISPLAY_TILTED_RING, DISPLAY_ORBITS, DISPLAY_FIRE,
     DISPLAY_ECHO, DISPLAY_FACES, DISPLAY_POLES, DISPLAY_BREATH, DISPLAY_SPARKS,
@@ -209,15 +207,12 @@ static void show_height_band(int height, uint8_t brightness, const bool enabled[
 static uint8_t fire_across(unsigned ring, unsigned pixel)
 {
     if (ring == STRIP_COUNT - 1) {
-        const bool inner = pixel < HORIZONTAL_INNER_PIXELS;
-        const unsigned offset = inner ? pixel : pixel - HORIZONTAL_INNER_PIXELS;
-        const unsigned count = inner ? HORIZONTAL_INNER_PIXELS : STRIP_PIXELS - HORIZONTAL_INNER_PIXELS;
-        return (uint8_t)(256 * offset / count);
+        return graph_horizontal_sweep_angle(pixel) >> 8;
     }
-    const unsigned before = pixel == 0 ? pixel : pixel - 1;
-    const unsigned after = pixel == STRIP_PIXELS - 1 ? pixel : pixel + 1;
-    const bool rising = RING_HEIGHTS[ring][after] >= RING_HEIGHTS[ring][before];
-    return (uint8_t)(256 * (2 * ring + rising) / FIRE_COLUMNS);
+    // Use the physical half of the ring. The inner LEDs are wired in reverse.
+    const uint16_t angle = graph_ring_angle(ring, pixel) + (ring == 0 ? 16384 : 0);
+    const bool positive_side = angle < 32768;
+    return (uint8_t)(256 * (2 * ring + positive_side) / FIRE_COLUMNS);
 }
 
 static ws2815_pixel_t fire_color(uint8_t heat)
@@ -391,7 +386,7 @@ static void show_orbits(const orbit_effect_t *orbits, const bool enabled[STRIP_C
     ws2815_pixel_t (*pixels)[STRIP_PIXELS] = *render_frame;
     for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {
         for (unsigned pixel = 0; pixel < STRIP_PIXELS; ++pixel) {
-            const orbit_light_t light = enabled[ring] ? orbit_sample(orbits, ring, RING_ANGLES[ring][pixel])
+            const orbit_light_t light = enabled[ring] ? orbit_sample(orbits, ring, graph_ring_angle(ring, pixel))
                                                      : (orbit_light_t){0};
             pixels[ring][pixel] = orbit_pixel(ring, light);
         }
@@ -446,15 +441,13 @@ static void clear_strips(void)
 static void show_ota_progress(unsigned progress)
 {
     static ws2815_pixel_t pixels[STRIP_PIXELS];
-    const unsigned ring = STRIP_COUNT - 1;
-    const uint16_t start = RING_ANGLES[ring][0];
     const unsigned arc = progress * 65536 / OTA_PROGRESS_FULL;
     // Keep the entire ring within the power budget, including the shared address.
     const ws2815_pixel_t color = progress == OTA_PROGRESS_FULL ? (ws2815_pixel_t){70, 3, 9} :
                                                                 (ws2815_pixel_t){22, 2, 65};
     for (unsigned i = 0; i < STRIP_PIXELS; ++i) {
-        const uint16_t angle = RING_ANGLES[ring][i] - start;
-        pixels[i] = angle < arc ? color : (ws2815_pixel_t){0};
+        const uint16_t angle = graph_horizontal_sweep_angle(i);
+        pixels[i] = progress > 0 && angle <= arc ? color : (ws2815_pixel_t){0};
     }
     led_output_show_progress(pixels);
 }
@@ -511,6 +504,7 @@ void app_main(void)
     const usb_serial_jtag_driver_config_t usb = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
     usb_serial_jtag_vfs_use_driver();
+    log_history_start();
     audio_input_start();
 
     bool enabled[STRIP_COUNT] = {true, true, true};
@@ -546,6 +540,10 @@ void app_main(void)
     audio_features_t audio = {0};
     int64_t audio_armed_at = 0;
     int64_t next_step = 0;
+    int64_t ble_restart_at = 0;
+    int64_t ble_flash_until = 0;
+    int mic_adjustment = 0;
+    bool ble_reset_notice = false;
     int64_t last_timed_step = 0;
     int64_t white_pulse_end = 0;
     unsigned white_test_step = 0;
@@ -562,10 +560,32 @@ void app_main(void)
 
     for (;;) {
         int64_t now = esp_timer_get_time();
+        bool pressed[STRIP_COUNT + 1];
+        for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i) {
+            pressed[i] = button_pressed(&buttons[i], now);
+        }
+        if (buttons[2].pressed && buttons[3].pressed) {
+            pressed[2] = pressed[3] = false;
+            mic_adjustment = 0;
+            if (ble_restart_at == 0) {
+                ble_restart_at = now + BLE_RESTART_HOLD_US;
+            } else if (ble_restart_at > 0 && now >= ble_restart_at) {
+                ble_restart_at = -1;
+                ESP_LOGI(TAG, "BLE restart requested with sensitivity buttons");
+                ble_restart();
+                ble_reset_notice = true;
+            }
+        } else if (!buttons[2].pressed && !buttons[3].pressed) {
+            ble_restart_at = 0;
+        }
+
         const int progress = ota_progress();
         if (progress != OTA_PROGRESS_IDLE) {
+            ble_take_flash_notice();
+            ble_flash_until = 0;
             if (last_ota_progress == OTA_PROGRESS_IDLE) {
                 ota_display_started = now;
+                ESP_LOGI(TAG, "OTA progress display started");
             }
             if (progress != last_ota_progress) {
                 show_ota_progress(progress);
@@ -576,6 +596,7 @@ void app_main(void)
         }
         if (last_ota_progress != OTA_PROGRESS_IDLE) {
             led_output_hide_progress();
+            ESP_LOGI(TAG, "OTA progress display ended");
             last_ota_progress = OTA_PROGRESS_IDLE;
             now = esp_timer_get_time();
             const int64_t elapsed = now - ota_display_started;
@@ -589,6 +610,15 @@ void app_main(void)
                 last_timed_step += elapsed;
             }
             audio_input_discard_events();
+        }
+        if (ble_flash_until != 0) {
+            if (now < ble_flash_until) {
+                vTaskDelay(1);
+                continue;
+            }
+            led_output_set_blue(false);
+            ble_flash_until = 0;
+            now = esp_timer_get_time();
         }
         if (mode == DISPLAY_WHITE_PULSE && now >= white_pulse_end) {
             if (white_on) {
@@ -669,6 +699,8 @@ void app_main(void)
                 paused = false;
                 next_step = now;
                 ESP_LOGI(TAG, "Height sweep started");
+            } else if (command == 'M') {
+                audio_input_request_measurement();
             } else if (command == 'm') {
                 mode = DISPLAY_AUDIO_SWEEP;
                 audio_active = false;
@@ -733,8 +765,8 @@ void app_main(void)
                          (audio_event.transient && audio_event.brightness >= TUNING(PLANE_TRANSIENT_THRESHOLD)))) {
                 graph_effect_accent(clap);
             }
-        } else if ((mode == DISPLAY_SPARKS || mode == DISPLAY_SPOTLIGHT || mode == DISPLAY_CONSTELLATIONS ||
-                    mode == DISPLAY_PENDULUM) &&
+        } else if ((mode == DISPLAY_ECHO || mode == DISPLAY_SPARKS || mode == DISPLAY_SPOTLIGHT ||
+                    mode == DISPLAY_CONSTELLATIONS || mode == DISPLAY_PENDULUM) &&
                    !paused && has_pulse) {
             const uint8_t impulse = sharp_impulse ? clap : 0;
             const uint8_t spectral = audio.sustained_voice > 0 ? voice : 0;
@@ -761,9 +793,12 @@ void app_main(void)
         const bool playing_effect = is_effect(mode);
         const bool diagnostic_animation = mode == DISPLAY_WAVE || mode == DISPLAY_HEIGHT_SWEEP ||
                                           mode == DISPLAY_AUDIO_SWEEP;
-        bool pressed[STRIP_COUNT + 1];
-        for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i) {
-            pressed[i] = button_pressed(&buttons[i], now);
+        const bool flash_notice = ble_take_flash_notice();
+        if ((ble_reset_notice || flash_notice) && ota_progress() == OTA_PROGRESS_IDLE) {
+            ble_reset_notice = false;
+            led_output_set_blue(true);
+            ble_flash_until = esp_timer_get_time() + BLE_FLASH_US;
+            continue;
         }
         if (mode == DISPLAY_MANUAL) {
             if (pressed[2]) {
@@ -851,8 +886,12 @@ void app_main(void)
                 next_step = now;
                 last_timed_step = 0;
             }
-            if (pressed[2] != pressed[3]) {
-                audio_input_adjust_sensitivity(pressed[3]);
+            if (ble_restart_at == 0 && pressed[2] != pressed[3]) {
+                mic_adjustment = pressed[3] ? 1 : -1;
+            }
+            if (mic_adjustment != 0 && !buttons[2].pressed && !buttons[3].pressed) {
+                audio_input_adjust_sensitivity(mic_adjustment > 0);
+                mic_adjustment = 0;
             }
         } else if (diagnostic_animation) {
             for (unsigned ring = 0; ring < STRIP_COUNT; ++ring) {

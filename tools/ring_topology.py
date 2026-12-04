@@ -32,6 +32,10 @@ SHARED_PIXELS = {
 # On this assembly the same address drives LEDs on both surfaces.
 DUAL_SURFACE_PIXELS = frozenset({(3, 97)})
 
+# LED 191 was measured beside the green junction. The route demo trims
+# that end of the arc to LED 190, while angular effects also address 191.
+ADDITIONAL_ANGULAR_RAYS = {("inner", 2, "green", "top"): (191,)}
+
 ARCS = {
     "outer": (
         Arc("top", "yellow", 1, 47, 24),

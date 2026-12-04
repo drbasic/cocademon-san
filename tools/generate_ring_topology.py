@@ -2,7 +2,65 @@
 
 from pathlib import Path
 
-from ring_topology import ARCS, JUNCTION_CENTERS, SHARED_PIXELS, face_routes, junction_arcs
+from ring_topology import (
+    ADDITIONAL_ANGULAR_RAYS, ARCS, JUNCTION_CENTERS, SHARED_PIXELS, face_routes, junction_arcs,
+)
+
+NODE_ANGLES = (
+    ("yellow", "top", "violet", "bottom"),
+    ("top", "green", "bottom", "cyan"),
+    ("green", "yellow", "cyan", "violet"),
+)
+TURN = 65536
+
+
+def horizontal_sweep_bounds(surface):
+    ring, seam = SHARED_PIXELS["cyan"]
+    centers = JUNCTION_CENTERS[surface]
+    if surface == "inner":
+        cyan_rays = [arc.last for arc in junction_arcs(surface) if arc.ring == ring and arc.end == "cyan"]
+        first, end = sorted(cyan_rays)
+        assert end == seam
+    else:
+        first = seam
+        end = 1 + max(pixel for arc in ARCS[surface] if arc.ring == ring for _, pixel in arc.pixels())
+    bounds = [first, *(centers[node][1] for node in ("violet", "green", "yellow")), end]
+    assert all(a < b for a, b in zip(bounds, bounds[1:]))
+    return bounds
+
+
+def angular_arc_pixels(surface, arc):
+    extension = ADDITIONAL_ANGULAR_RAYS.get((surface, arc.ring, arc.start, arc.end), ())
+    return tuple((arc.ring, pixel) for pixel in extension) + arc.pixels()
+
+
+def calibrated_angles():
+    angles = [[None] * 200 for _ in NODE_ANGLES]
+    quarter = TURN // 4
+    for surface, arcs in ARCS.items():
+        centers = JUNCTION_CENTERS[surface]
+        for arc in arcs:
+            if arc.ring == 3:
+                continue
+            points = angular_arc_pixels(surface, arc)
+            offset = int(centers.get(arc.start) != points[0])
+            length = 2 * (len(points) - 1) + offset + int(centers.get(arc.end) != points[-1])
+            ring = arc.ring - 1
+            start = NODE_ANGLES[ring].index(arc.start)
+            end = NODE_ANGLES[ring].index(arc.end)
+            direction = 1 if (end - start) % 4 == 1 else -1
+            assert (end - start) % 4 in (1, 3)
+            # A measured center lies exactly on its axis. The nearest rays
+            # on either side of a gap sit half a pixel from the virtual center.
+            for i, (_, pixel) in enumerate(points):
+                angle = (start * quarter + direction * ((2 * i + offset) * quarter // length)) % TURN
+                assert angles[ring][pixel] is None or angles[ring][pixel] == angle
+                angles[ring][pixel] = angle
+        bounds = horizontal_sweep_bounds(surface)
+        for section, (first, end) in enumerate(zip(bounds, bounds[1:])):
+            for pixel in range(first, end):
+                angles[2][pixel] = ((section + 2) * quarter + (pixel - first) * quarter // (end - first)) % TURN
+    return angles
 
 
 def render():
@@ -41,6 +99,28 @@ def render():
             else:
                 lines.append(f"        [{nodes[name]}] = {{UINT8_MAX, UINT8_MAX}},")
         lines.append("    },")
+    inner = ARCS["inner"]
+    lines.extend(("};", "", "static const uint8_t INNER_BOUNDS[GRAPH_RINGS][2] = {"))
+    for ring in range(1, 4):
+        pixels = [pixel for arc in inner if arc.ring == ring for _, pixel in angular_arc_pixels("inner", arc)
+                  if (ring, pixel) != SHARED_PIXELS["cyan"]]
+        lines.append(f"    {{{min(pixels)}, {max(pixels)}}},")
+    lines.extend(("};", "", "// UINT16_MAX marks pixels outside the manually calibrated arcs.",
+                  "static const uint16_t CALIBRATED_ANGLES[GRAPH_RINGS][GRAPH_PIXELS] = {"))
+    for angles in calibrated_angles():
+        lines.append("    {")
+        for start in range(0, len(angles), 10):
+            values = angles[start:start + 10]
+            assert TURN - 1 not in values
+            lines.append("        " + ", ".join(f"{value if value is not None else TURN - 1:5}" for value in values) + ",")
+        lines.append("    },")
+    lines.extend(("};", "", "const orbit_junction_t ORBIT_JUNCTIONS[ORBIT_CROSSINGS] = {"))
+    for node, (ring, pixel) in SHARED_PIXELS.items():
+        shared = ring - 1
+        other, = (i for i, angle_nodes in enumerate(NODE_ANGLES) if i != shared and node in angle_nodes)
+        shared_angle = NODE_ANGLES[shared].index(node) * (TURN // 4)
+        other_angle = NODE_ANGLES[other].index(node) * (TURN // 4)
+        lines.append(f"    {{{shared}, {pixel}, {other}, {shared_angle}, {other_angle}}},")
     lines.extend(("};", ""))
     return "\n".join(lines)
 

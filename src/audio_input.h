@@ -12,6 +12,7 @@ typedef struct {
 
 void audio_input_start(void);
 void audio_input_recalibrate(void);
+void audio_input_request_measurement(void);
 void audio_input_adjust_sensitivity(bool increase);
 void audio_input_discard_events(void);
 

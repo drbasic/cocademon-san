@@ -4,12 +4,11 @@
 #include <stdbool.h>
 
 #include "effect_tuning.h"
-#include "orbit_effect.h"
-#include "ring_angles.h"
+#include "graph_effect.h"
 
 #define TURN 6.28318530718f
 
-static spatial_point_t coordinates[3][200];
+static spatial_point_t coordinates[GRAPH_RINGS][GRAPH_PIXELS];
 static bool coordinates_ready;
 
 static spatial_point_t point_on_ring(unsigned ring, uint16_t angle)
@@ -31,15 +30,10 @@ static void init_coordinates(void)
     if (coordinates_ready) {
         return;
     }
-    for (unsigned ring = 0; ring < 3; ++ring) {
-        for (unsigned pixel = 0; pixel < 200; ++pixel) {
-            coordinates[ring][pixel] = point_on_ring(ring, RING_ANGLES[ring][pixel]);
+    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            coordinates[ring][pixel] = point_on_ring(ring, graph_ring_angle(ring, pixel));
         }
-    }
-    for (unsigned i = 0; i < ORBIT_CROSSINGS; ++i) {
-        const orbit_junction_t junction = ORBIT_JUNCTIONS[i];
-        coordinates[junction.shared_ring][junction.shared_pixel] =
-            point_on_ring(junction.shared_ring, junction.shared_angle);
     }
     coordinates_ready = true;
 }

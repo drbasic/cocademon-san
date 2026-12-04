@@ -3,6 +3,7 @@
 #include "effect_config.h"
 #include "effect_tuning.h"
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -18,10 +19,19 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "ota.h"
+#include "log_history.h"
 
 static const char *const TAG = "ble";
 static const char DEVICE_NAME[] = "Cocademon-BLE";
 static uint32_t pairing_pin;
+static atomic_bool flash_notice;
+static atomic_bool restart_pending;
+static struct ble_npl_event restart_event;
+static struct ble_npl_callout health_timer;
+static uint16_t active_connection = BLE_HS_CONN_HANDLE_NONE;
+static unsigned missing_advertising_checks;
+
+enum { BLE_HEALTH_INTERVAL_MS = 1000, BLE_MISSING_ADVERTISING_LIMIT = 3 };
 void ble_store_config_init(void);
 
 #if __has_include("ble_pin.local.h")
@@ -95,6 +105,22 @@ static const ble_uuid128_t effect_config_service_uuid = BLE_UUID128_INIT(
     0x08, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
 static const ble_uuid128_t frame_stats_uuid = BLE_UUID128_INIT(
     0x21, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+static const ble_uuid128_t log_history_uuid = BLE_UUID128_INIT(
+    0x41, 0x00, 0x7f, 0x81, 0x58, 0x64, 0x8a, 0xb3, 0xf3, 0x4a, 0x8d, 0x9a, 0x81, 0x5a, 0x23, 0xbe);
+
+static int read_log_history(uint16_t conn_handle, uint16_t attr_handle,
+                            struct ble_gatt_access_ctxt *access, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+    static char snapshot[LOG_HISTORY_BYTES];
+    static size_t length;
+    if (access->offset == 0) {
+        length = log_history_read(snapshot);
+    }
+    return os_mbuf_append(access->om, snapshot, length) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
 
 void ble_report_frame(bool overlapped, uint32_t preparation_us, uint32_t transmit_us)
 {
@@ -340,6 +366,8 @@ static const struct ble_gatt_svc_def effect_config_service[] = {
             TUNING_CHARACTERISTIC(S, 0x20),
             {.uuid = &frame_stats_uuid.u, .access_cb = read_frame_stats, .flags = BLE_GATT_CHR_F_READ},
             TUNING_CHARACTERISTIC(H, 0x22),
+            {.uuid = &log_history_uuid.u, .access_cb = read_log_history,
+             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_READ_AUTHEN},
             {0},
         },
     },
@@ -353,11 +381,27 @@ static void advertise(void);
 static int gap_event(struct ble_gap_event *event, void *arg)
 {
     (void)arg;
+    if (event->type == BLE_GAP_EVENT_PASSKEY_ACTION &&
+        event->passkey.params.action == BLE_SM_IOACT_DISP) {
+        struct ble_sm_io io = {.action = BLE_SM_IOACT_DISP, .passkey = pairing_pin};
+        printf("BLE pairing PIN: %06lu\n", (unsigned long)pairing_pin);
+        return ble_sm_inject_io(event->passkey.conn_handle, &io);
+    }
     if (event->type == BLE_GAP_EVENT_DISCONNECT) {
+        active_connection = BLE_HS_CONN_HANDLE_NONE;
         ble_ota_disconnect(event->disconnect.conn.conn_handle);
-        advertise();
-    } else if (event->type == BLE_GAP_EVENT_CONNECT && event->connect.status != 0) {
-        advertise();
+        ESP_LOGI(TAG, "BLE client disconnected, reason %d", event->disconnect.reason);
+        if (ble_hs_synced()) {
+            advertise();
+        }
+    } else if (event->type == BLE_GAP_EVENT_CONNECT) {
+        if (event->connect.status == 0) {
+            active_connection = event->connect.conn_handle;
+            ESP_LOGI(TAG, "BLE client connected");
+            atomic_store(&flash_notice, true);
+        } else {
+            advertise();
+        }
     }
     return 0;
 }
@@ -374,12 +418,6 @@ static void advertise(void)
     const struct ble_hs_adv_fields fields = {
         .flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP,
         .name = (const uint8_t *)DEVICE_NAME,
-    if (event->type == BLE_GAP_EVENT_PASSKEY_ACTION &&
-        event->passkey.params.action == BLE_SM_IOACT_DISP) {
-        struct ble_sm_io io = {.action = BLE_SM_IOACT_DISP, .passkey = pairing_pin};
-        ESP_LOGI(TAG, "BLE pairing PIN: %06lu", (unsigned long)pairing_pin);
-        return ble_sm_inject_io(event->passkey.conn_handle, &io);
-    }
         .name_len = sizeof(DEVICE_NAME) - 1,
         .name_is_complete = 1,
     };
@@ -405,6 +443,57 @@ static void advertise(void)
     } else {
         ESP_LOGI(TAG, "Advertising %s", DEVICE_NAME);
     }
+}
+
+static void synchronized(void)
+{
+    missing_advertising_checks = 0;
+    atomic_store(&restart_pending, false);
+    advertise();
+}
+
+static void restart_host(struct ble_npl_event *event)
+{
+    (void)event;
+    ESP_LOGI(TAG, "Restarting BLE");
+    if (ble_hs_synced()) {
+        ble_hs_sched_reset(BLE_HS_EAPP);
+    } else {
+        atomic_store(&restart_pending, false);
+    }
+}
+
+void ble_restart(void)
+{
+    if (!atomic_exchange(&restart_pending, true)) {
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &restart_event);
+    }
+}
+
+bool ble_take_flash_notice(void)
+{
+    return atomic_exchange(&flash_notice, false);
+}
+
+static void check_ble_health(struct ble_npl_event *event)
+{
+    (void)event;
+    if (ble_hs_synced() && !atomic_load(&restart_pending)) {
+        struct ble_gap_conn_desc connection;
+        const bool connected = active_connection != BLE_HS_CONN_HANDLE_NONE &&
+                               ble_gap_conn_find(active_connection, &connection) == 0;
+        if (connected || ble_gap_adv_active()) {
+            missing_advertising_checks = 0;
+        } else if (++missing_advertising_checks >= BLE_MISSING_ADVERTISING_LIMIT) {
+            missing_advertising_checks = 0;
+            ESP_LOGW(TAG, "BLE watchdog: no client and advertising stopped");
+            atomic_store(&flash_notice, true);
+            ble_restart();
+        }
+    } else {
+        missing_advertising_checks = 0;
+    }
+    ble_npl_callout_reset(&health_timer, ble_npl_time_ms_to_ticks32(BLE_HEALTH_INTERVAL_MS));
 }
 
 static void host_task(void *argument)
@@ -438,15 +527,11 @@ esp_err_t ble_start(uint8_t ring_count, uint8_t pixels_per_ring)
         ble_gatts_count_cfg(effect_config_service) != 0 || ble_gatts_add_svcs(effect_config_service) != 0) {
         return ESP_FAIL;
     }
-    ble_hs_cfg.sync_cb = advertise;
-    nimble_port_freertos_init(host_task);
-    return ESP_OK;
-}
-
-bool ble_read_command(ble_command_t *command)
-{
-    return xQueueReceive(commands, command, 0) == pdTRUE;
-}
+    ble_npl_event_init(&restart_event, restart_host, NULL);
+    if (ble_npl_callout_init(&health_timer, nimble_port_get_dflt_eventq(), check_ble_health, NULL) != 0) {
+        return ESP_ERR_NO_MEM;
+    }
+    ble_hs_cfg.sync_cb = synchronized;
     ble_hs_cfg.sm_io_cap = BLE_HS_IO_DISPLAY_ONLY;
     ble_hs_cfg.sm_mitm = 1;
     ble_hs_cfg.sm_sc = 1;
@@ -455,3 +540,12 @@ bool ble_read_command(ble_command_t *command)
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
     ble_store_config_init();
+    nimble_port_freertos_init(host_task);
+    ble_npl_callout_reset(&health_timer, ble_npl_time_ms_to_ticks32(BLE_HEALTH_INTERVAL_MS));
+    return ESP_OK;
+}
+
+bool ble_read_command(ble_command_t *command)
+{
+    return xQueueReceive(commands, command, 0) == pdTRUE;
+}

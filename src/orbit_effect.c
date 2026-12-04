@@ -7,34 +7,10 @@
 enum {
     QUARTER_TURN = 16384,
     HALF_TURN = 32768,
-    THREE_QUARTERS = 49152,
 };
 
 static const unsigned STEP_SETTINGS[ORBIT_COUNT] = {
     TUNE_ORBITS_RING1_STEP, TUNE_ORBITS_RING2_STEP, TUNE_ORBITS_RING3_STEP,
-};
-
-// Ring 1 uses axes Y/Z, ring 2 uses Z/X, and ring 3 uses X/Y.
-// These angular landmarks locate comet encounters and anchor the spatial model.
-const orbit_junction_t ORBIT_JUNCTIONS[ORBIT_CROSSINGS] = {
-    {.shared_ring = 1, .shared_pixel = 48, .other_ring = 0,
-     .shared_angle = 0, .other_angle = QUARTER_TURN},
-    // Ring 1 has a gap between LEDs 96 and 183 at this junction.
-    {.shared_ring = 1, .shared_pixel = 120, .other_ring = 0,
-     .shared_angle = HALF_TURN, .other_angle = THREE_QUARTERS},
-    // Ring 1 has a gap between LEDs 23 and 24 at this junction.
-    {.shared_ring = 2, .shared_pixel = 175, .other_ring = 0,
-     .shared_angle = QUARTER_TURN, .other_angle = 0},
-    // Ring 1 has a gap between LEDs 71 and 72 at this junction.
-    {.shared_ring = 2, .shared_pixel = 123, .other_ring = 0,
-     .shared_angle = THREE_QUARTERS, .other_angle = HALF_TURN},
-    // Ring 2 has a gap between LEDs 23 and 24 at this junction.
-    {.shared_ring = 2, .shared_pixel = 149, .other_ring = 1,
-     .shared_angle = 0, .other_angle = QUARTER_TURN},
-    // Ring 2 has a gap between LEDs 72 and 73 at this junction.
-    // On this assembly, ring 3 address 97 lights both the inner and outer LEDs.
-    {.shared_ring = 2, .shared_pixel = 97, .other_ring = 1,
-     .shared_angle = HALF_TURN, .other_angle = THREE_QUARTERS},
 };
 
 static unsigned angle_distance(uint16_t first, uint16_t second)

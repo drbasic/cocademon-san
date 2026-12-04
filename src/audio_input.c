@@ -28,6 +28,7 @@ static QueueHandle_t audio_levels;
 static const float MIC_SENSITIVITY[] = {0.55f, 0.90f, 1.0f, 1.4f, 1.9f, 2.6f, 3.6f};
 static atomic_uint mic_sensitivity_index = 1;
 static atomic_bool calibration_requested = true;
+static atomic_bool measurement_requested;
 enum { MIC_SENSITIVITY_COUNT = sizeof(MIC_SENSITIVITY) / sizeof(MIC_SENSITIVITY[0]) };
 
 static uint16_t microphone_level(float rms)
@@ -49,11 +50,17 @@ void audio_input_adjust_sensitivity(bool increase)
     ESP_LOGI(TAG, "Microphone sensitivity %u/%u", next + 1, MIC_SENSITIVITY_COUNT);
 }
 
+void audio_input_request_measurement(void)
+{
+    atomic_store(&measurement_requested, true);
+}
+
 static void microphone_task(void *argument)
 {
     i2s_chan_handle_t rx = argument;
     static int32_t samples[AUDIO_BLOCK_FRAMES * 2];
     unsigned sample_count = 0;
+    bool measuring = false;
     audio_stats_t stats[2];
     audio_pulse_detector_t pulse = {0};
     static audio_spectrum_t spectrum;
@@ -66,6 +73,13 @@ static void microphone_task(void *argument)
     }
 
     for (;;) {
+        if (atomic_exchange(&measurement_requested, false) && !measuring) {
+            measuring = true;
+            sample_count = 0;
+            for (size_t slot = 0; slot < 2; ++slot) {
+                stats[slot] = (audio_stats_t){.min = INT32_MAX, .max = INT32_MIN};
+            }
+        }
         size_t bytes_read = 0;
         const esp_err_t result = i2s_channel_read(rx, samples, sizeof(samples), &bytes_read, 100);
         if (result != ESP_ERR_TIMEOUT) {
@@ -144,15 +158,18 @@ static void microphone_task(void *argument)
         if (sample_count >= SAMPLE_RATE_HZ) {
             for (size_t slot = 0; slot < 2; ++slot) {
                 audio_stats_t *channel = &stats[slot];
-                const double mean = (double)channel->sum / sample_count;
-                const double variance = (double)channel->sum_squares / sample_count - mean * mean;
-                const double rms = sqrt(fmax(variance, 1.0));
-                ESP_LOGI(TAG, "Microphone %c: %.1f dBFS, range [%ld, %ld]",
-                         slot == 0 ? 'L' : 'R', 20.0 * log10(rms / 8388608.0),
-                         (long)channel->min, (long)channel->max);
+                if (measuring) {
+                    const double mean = (double)channel->sum / sample_count;
+                    const double variance = (double)channel->sum_squares / sample_count - mean * mean;
+                    const double rms = sqrt(fmax(variance, 1.0));
+                    ESP_LOGI(TAG, "Microphone %c: %.1f dBFS, range [%ld, %ld]",
+                             slot == 0 ? 'L' : 'R', 20.0 * log10(rms / 8388608.0),
+                             (long)channel->min, (long)channel->max);
+                }
                 *channel = (audio_stats_t){.min = INT32_MAX, .max = INT32_MIN};
             }
             sample_count = 0;
+            measuring = false;
         }
     }
 }
