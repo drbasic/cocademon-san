@@ -85,6 +85,13 @@ typedef enum {
     DISPLAY_EQUATOR,
     DISPLAY_SPECTRAL_RINGS,
     DISPLAY_PLANE_SWEEP,
+    DISPLAY_LIGHTNING,
+    DISPLAY_COUNTER_WAVES,
+    DISPLAY_SOUND_PENCIL,
+    DISPLAY_EQUATOR_OVERFLOW,
+    DISPLAY_FLASH_SHADOW,
+    DISPLAY_DOUBLE_SPIRAL,
+    DISPLAY_TUNING_FORK,
 } display_mode_t;
 
 typedef struct {
@@ -100,14 +107,14 @@ static const char *const TAG = "cocademon";
 static const char COMMAND_HELP[] =
     "Effects: a = aurora, r = tilted ring, o = orbits, f = fire, e = echo, g = faces, "
     "d = poles, u = breath, s = sparks, t = weave, z = spotlight, n = constellations, "
-    "j = spectrum, i = imprint, y = pendulum, q = equator, S = spectral rings, H = sphere slice. "
+    "j = spectrum, i = imprint, y = pendulum, q = equator, S = spectral rings, H = sphere slice, L = inner lightning, B = counter waves, P = sound pencil, W = equator overflow, D = flash shadow, R = double spiral, V = tuning fork. "
     "Controls: c = calibration, w = running pixel, v = manual pixel, h = height sweep, "
     "m = sound sweep, M = log microphone level, p = pause, b = power test, k = clap background, + and - = mic sensitivity, x = stop, ? = help";
 static const display_mode_t EFFECTS[] = {
     DISPLAY_AURORA, DISPLAY_TILTED_RING, DISPLAY_ORBITS, DISPLAY_FIRE,
     DISPLAY_ECHO, DISPLAY_FACES, DISPLAY_POLES, DISPLAY_BREATH, DISPLAY_SPARKS,
     DISPLAY_WEAVE, DISPLAY_SPOTLIGHT, DISPLAY_CONSTELLATIONS, DISPLAY_COMPASS, DISPLAY_IMPRINT, DISPLAY_PENDULUM,
-    DISPLAY_EQUATOR, DISPLAY_SPECTRAL_RINGS, DISPLAY_PLANE_SWEEP,
+    DISPLAY_EQUATOR, DISPLAY_SPECTRAL_RINGS, DISPLAY_PLANE_SWEEP, DISPLAY_LIGHTNING, DISPLAY_COUNTER_WAVES, DISPLAY_SOUND_PENCIL, DISPLAY_EQUATOR_OVERFLOW, DISPLAY_FLASH_SHADOW, DISPLAY_DOUBLE_SPIRAL, DISPLAY_TUNING_FORK,
 };
 static const char EFFECT_COMMANDS[] = EFFECT_CONFIG_COMMANDS;
 enum { EFFECT_COUNT = sizeof(EFFECTS) / sizeof(EFFECTS[0]) };
@@ -248,6 +255,9 @@ static uint8_t effect_accent_strength(uint8_t strength, const effect_config_t *c
 
 static uint8_t effect_sound_level(display_mode_t mode, const audio_features_t *audio)
 {
+    if (mode == DISPLAY_SOUND_PENCIL || mode == DISPLAY_EQUATOR_OVERFLOW) {
+        return audio->sustained_voice > audio->level ? audio->sustained_voice : audio->level;
+    }
     if (mode == DISPLAY_PLANE_SWEEP) {
         return 0;
     }
@@ -286,19 +296,21 @@ static void show_fire(const fire_effect_t *fire, const bool enabled[STRIP_COUNT]
 
 static bool is_effect(display_mode_t mode)
 {
-    return mode >= DISPLAY_FIRE && mode <= DISPLAY_PLANE_SWEEP;
+    return mode >= DISPLAY_FIRE && mode <= DISPLAY_TUNING_FORK;
 }
 
 static bool is_graph_effect(display_mode_t mode)
 {
-    return mode >= DISPLAY_ECHO && mode <= DISPLAY_PLANE_SWEEP;
+    return mode >= DISPLAY_ECHO && mode <= DISPLAY_TUNING_FORK;
 }
 
 static void show_graph_effect(display_mode_t mode, led_gains_t output)
 {
     graph_effect_render(*render_frame);
     if (mode == DISPLAY_SPARKS || mode == DISPLAY_SPOTLIGHT || mode == DISPLAY_CONSTELLATIONS ||
-        mode == DISPLAY_EQUATOR || mode == DISPLAY_SPECTRAL_RINGS || mode == DISPLAY_PLANE_SWEEP) {
+        mode == DISPLAY_EQUATOR || mode == DISPLAY_SPECTRAL_RINGS || mode == DISPLAY_PLANE_SWEEP ||
+        mode == DISPLAY_COUNTER_WAVES || mode == DISPLAY_EQUATOR_OVERFLOW ||
+        mode == DISPLAY_DOUBLE_SPIRAL) {
         led_output_publish(output);
         return;
     }
@@ -352,6 +364,13 @@ static display_mode_t start_effect(unsigned index, aurora_effect_t *aurora, tilt
             [DISPLAY_EQUATOR - DISPLAY_ECHO] = GRAPH_EQUATOR,
             [DISPLAY_SPECTRAL_RINGS - DISPLAY_ECHO] = GRAPH_SPECTRAL_RINGS,
             [DISPLAY_PLANE_SWEEP - DISPLAY_ECHO] = GRAPH_PLANE_SWEEP,
+            [DISPLAY_LIGHTNING - DISPLAY_ECHO] = GRAPH_LIGHTNING,
+            [DISPLAY_COUNTER_WAVES - DISPLAY_ECHO] = GRAPH_COUNTER_WAVES,
+            [DISPLAY_SOUND_PENCIL - DISPLAY_ECHO] = GRAPH_SOUND_PENCIL,
+            [DISPLAY_EQUATOR_OVERFLOW - DISPLAY_ECHO] = GRAPH_EQUATOR_OVERFLOW,
+            [DISPLAY_FLASH_SHADOW - DISPLAY_ECHO] = GRAPH_FLASH_SHADOW,
+            [DISPLAY_DOUBLE_SPIRAL - DISPLAY_ECHO] = GRAPH_DOUBLE_SPIRAL,
+            [DISPLAY_TUNING_FORK - DISPLAY_ECHO] = GRAPH_TUNING_FORK,
         };
         graph_effect_reset(graph_kinds[mode - DISPLAY_ECHO], esp_random());
     } else {
@@ -758,7 +777,8 @@ void app_main(void)
             orbit_accent(&orbits, clap);
         } else if (mode == DISPLAY_FIRE && !paused && sharp_impulse && clap) {
             fire_accent(&fire, clap);
-        } else if (mode == DISPLAY_EQUATOR && !paused && sharp_impulse && clap) {
+        } else if ((mode == DISPLAY_EQUATOR || mode == DISPLAY_FLASH_SHADOW) &&
+                   !paused && sharp_impulse && clap) {
             graph_effect_accent(clap);
         } else if (mode == DISPLAY_PLANE_SWEEP && !paused && has_pulse) {
             if (clap && (audio_event.clap ||
@@ -766,7 +786,10 @@ void app_main(void)
                 graph_effect_accent(clap);
             }
         } else if ((mode == DISPLAY_ECHO || mode == DISPLAY_SPARKS || mode == DISPLAY_SPOTLIGHT ||
-                    mode == DISPLAY_CONSTELLATIONS || mode == DISPLAY_PENDULUM) &&
+                    mode == DISPLAY_CONSTELLATIONS || mode == DISPLAY_PENDULUM || mode == DISPLAY_LIGHTNING ||
+                    mode == DISPLAY_COUNTER_WAVES || mode == DISPLAY_SOUND_PENCIL ||
+                    mode == DISPLAY_EQUATOR_OVERFLOW || mode == DISPLAY_DOUBLE_SPIRAL ||
+                    mode == DISPLAY_TUNING_FORK) &&
                    !paused && has_pulse) {
             const uint8_t impulse = sharp_impulse ? clap : 0;
             const uint8_t spectral = audio.sustained_voice > 0 ? voice : 0;

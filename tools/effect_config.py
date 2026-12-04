@@ -14,7 +14,7 @@ CONFIG_UUID = "be235a81-9a8d-4af3-b38a-6458817f0007"
 DEFAULT_FILE = Path(__file__).resolve().parent.parent / "effects.json"
 TUNING_CATALOG = DEFAULT_FILE.parent / "src" / "effect_tuning.def"
 VERSION = 1
-EFFECTS = "arofegdustznjiyqSH"
+EFFECTS = "arofegdustznjiyqSHLBPWDRV"
 SUPPORTED_EFFECT_ORDERS = tuple(EFFECTS[:count] for count in range(15, len(EFFECTS) + 1))
 PARAMETERS = {
     "idle_brightness": (0, 200),

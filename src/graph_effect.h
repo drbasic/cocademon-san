@@ -23,6 +23,13 @@ typedef enum {
     GRAPH_EQUATOR,
     GRAPH_SPECTRAL_RINGS,
     GRAPH_PLANE_SWEEP,
+    GRAPH_LIGHTNING,
+    GRAPH_COUNTER_WAVES,
+    GRAPH_SOUND_PENCIL,
+    GRAPH_EQUATOR_OVERFLOW,
+    GRAPH_FLASH_SHADOW,
+    GRAPH_DOUBLE_SPIRAL,
+    GRAPH_TUNING_FORK,
 } graph_effect_kind_t;
 
 void graph_effect_reset(graph_effect_kind_t kind, uint32_t seed);

@@ -80,6 +80,31 @@ typedef struct {
     bool active;
 } plane_shot_t;
 
+enum { COUNTER_WAVE_PAIRS = 5 };
+
+typedef struct {
+    float progress, strength;
+    uint16_t origin;
+} counter_wave_t;
+
+typedef struct {
+    ws2815_pixel_t color;
+    uint8_t level;
+} ink_pixel_t;
+
+typedef struct {
+    float level, age;
+    uint16_t origin;
+    bool spill_armed;
+} overflow_t;
+
+enum { SHADOW_PULSES = 3, SPIRAL_COUNT = 2, SPIRAL_LEGS = 3 };
+
+typedef struct {
+    spatial_point_t axis;
+    float age, strength;
+} shadow_pulse_t;
+
 _Static_assert(NODE_COUNT <= 8, "Spark routes store visited junctions in one byte");
 _Static_assert((int)GRAPH_RINGS == (int)AUDIO_BANDS, "Each spectral ring needs one frequency band");
 
@@ -89,6 +114,8 @@ static struct {
     unsigned frame, face, next_echo, next_spark;
     float sound, accent, fill, inside, phase, spawn;
     echo_t echoes[ECHO_COUNT];
+    echo_t lightning[2][SURFACE_COUNT];
+    unsigned next_lightning;
     spark_t sparks[SPARK_COUNT];
     uint8_t bands[AUDIO_BANDS];
     weave_thread_t threads[WEAVE_THREADS];
@@ -105,6 +132,16 @@ static struct {
     spectral_ring_t spectral_rings[GRAPH_RINGS];
     plane_shot_t plane_shots[PLANE_SHOTS];
     unsigned next_plane_shot;
+    counter_wave_t counter_waves[COUNTER_WAVE_PAIRS];
+    unsigned next_counter_wave;
+    uint8_t pencil_route;
+    unsigned pencil_step;
+    overflow_t overflow;
+    shadow_pulse_t shadows[SHADOW_PULSES];
+    unsigned next_shadow;
+    uint8_t spiral_routes[SPIRAL_COUNT][SPIRAL_LEGS];
+    int8_t fork_shape[GRAPH_RINGS][GRAPH_PIXELS];
+    ink_pixel_t ink[GRAPH_RINGS][GRAPH_PIXELS];
     float travel, pending_impact;
 } effect;
 
@@ -258,12 +295,9 @@ static void light(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS], graph_pixel_t
     pixel->blue = (uint8_t)fminf(255.0f, pixel->blue + blue);
 }
 
-static void start_echo(float strength)
+static void init_echo(echo_t *echo, unsigned surface, unsigned origin, float strength)
 {
-    echo_t *echo = &effect.echoes[effect.next_echo];
-    effect.next_echo = (effect.next_echo + 1) % ECHO_COUNT;
-    *echo = (echo_t){.surface = random_value() % SURFACE_COUNT,
-                     .origin = random_value() % NODE_COUNT, .brightness = strength};
+    *echo = (echo_t){.surface = surface, .origin = origin, .brightness = strength};
     const graph_arc_t *arcs = GRAPH_ARCS[echo->surface];
     unsigned outgoing[ARC_COUNT];
     unsigned count = 0;
@@ -304,38 +338,85 @@ static void start_echo(float strength)
     }
 }
 
-static float echo_intensity(const echo_t *echo, unsigned distance)
+static void start_echo(float strength)
 {
-    return echo->brightness * glow(echo->age - distance, TUNING(ECHO_WAVE_WIDTH)) /
-           (1.0f + distance * TUNING(ECHO_DISTANCE_LOSS));
+    const unsigned surface = random_value() % SURFACE_COUNT;
+    const unsigned origin = random_value() % NODE_COUNT;
+    init_echo(&effect.echoes[effect.next_echo], surface, origin, strength);
+    effect.next_echo = (effect.next_echo + 1) % ECHO_COUNT;
+}
+
+static void start_lightning(float strength)
+{
+    const unsigned origin = random_value() % NODE_COUNT;
+    echo_t *strike = effect.lightning[effect.next_lightning];
+    init_echo(&strike[SURFACE_INNER], SURFACE_INNER, origin, strength);
+    init_echo(&strike[SURFACE_OUTER], SURFACE_OUTER, origin, strength * 0.75f);
+    strike[SURFACE_OUTER].age = -TUNING(LIGHTNING_OUTER_DELAY) * TUNING(LIGHTNING_SPEED);
+    effect.next_lightning = (effect.next_lightning + 1) % 2;
+}
+
+static void render_echo_wave(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS], const echo_t *echo,
+                             float width, float loss, float shift, float red, float green,
+                             float green_floor, float blue)
+{
+    if (echo->brightness == 0.0f || echo->age < 0.0f) {
+        return;
+    }
+    const graph_arc_t *arcs = GRAPH_ARCS[echo->surface];
+    for (unsigned a = 0; a < ARC_COUNT; ++a) {
+        const graph_arc_t *arc = &arcs[a];
+        const bool initial = echo->exits & (1U << a);
+        const unsigned start = !initial && arc->start == echo->origin ? NO_DISTANCE : echo->distance[arc->start];
+        const unsigned end = !initial && arc->end == echo->origin ? NO_DISTANCE : echo->distance[arc->end];
+        const unsigned length = arc_length(arc);
+        for (unsigned k = 0; k < length; ++k) {
+            const unsigned forward = start + k + 1;
+            const unsigned backward = end + length - k;
+            const unsigned distance = forward < backward ? forward : backward;
+            const float level = echo->brightness * glow(echo->age - distance, width) / (1.0f + distance * loss);
+            const float white = 1.0f / (1.0f + distance * shift);
+            light(frame, arc_pixel(arc, k), red * level * white, (green_floor + green * white) * level, blue * level);
+        }
+    }
 }
 
 static void render_echo(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
 {
     for (unsigned i = 0; i < ECHO_COUNT; ++i) {
-        const echo_t *echo = &effect.echoes[i];
-        if (echo->brightness == 0.0f) {
-            continue;
-        }
-        const graph_arc_t *arcs = GRAPH_ARCS[echo->surface];
-        for (unsigned a = 0; a < ARC_COUNT; ++a) {
-            const graph_arc_t *arc = &arcs[a];
-            const bool initial = echo->exits & (1U << a);
-            const unsigned start = !initial && arc->start == echo->origin ?
-                                    NO_DISTANCE : echo->distance[arc->start];
-            const unsigned end = !initial && arc->end == echo->origin ?
-                                  NO_DISTANCE : echo->distance[arc->end];
-            const unsigned length = arc_length(arc);
-            for (unsigned k = 0; k < length; ++k) {
-                const unsigned forward = start + k + 1;
-                const unsigned backward = end + length - k;
-                const unsigned distance = forward < backward ? forward : backward;
-                const float level = echo_intensity(echo, distance);
-                const float white = 1.0f / (1.0f + distance * TUNING(ECHO_COLOR_SHIFT));
-                light(frame, arc_pixel(arc, k), TUNING(ECHO_WHITE_RED) * level * white,
-                      (16.0f + TUNING(ECHO_WHITE_GREEN) * white) * level, TUNING(ECHO_BLUE_PEAK) * level);
+        render_echo_wave(frame, &effect.echoes[i], TUNING(ECHO_WAVE_WIDTH), TUNING(ECHO_DISTANCE_LOSS),
+                         TUNING(ECHO_COLOR_SHIFT), TUNING(ECHO_WHITE_RED), TUNING(ECHO_WHITE_GREEN),
+                         16.0f, TUNING(ECHO_BLUE_PEAK));
+    }
+}
+
+static void tick_lightning(void)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned surface = 0; surface < SURFACE_COUNT; ++surface) {
+            echo_t *wave = &effect.lightning[i][surface];
+            if (wave->brightness > 0.0f) {
+                wave->age += TUNING(LIGHTNING_SPEED);
+                if (wave->age > 164.0f + TUNING(LIGHTNING_WIDTH)) {
+                    wave->brightness = 0.0f;
+                }
             }
         }
+    }
+    if (every(TUNING(LIGHTNING_IDLE_INTERVAL))) {
+        start_lightning(TUNING(LIGHTNING_IDLE_STRENGTH));
+    }
+}
+
+static void render_lightning(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        const float width = TUNING(LIGHTNING_WIDTH);
+        const float loss = TUNING(LIGHTNING_DISTANCE_LOSS);
+        render_echo_wave(frame, &effect.lightning[i][SURFACE_INNER], width, loss, 0.006f,
+                         250.0f, 230.0f, 12.0f, 255.0f);
+        render_echo_wave(frame, &effect.lightning[i][SURFACE_OUTER], width, loss, 0.0f,
+                         43.0f, 112.0f, 0.0f, 255.0f);
     }
 }
 
@@ -1540,12 +1621,12 @@ static uint8_t add_plane_channel(unsigned current, unsigned center, unsigned edg
     return value > 255 ? 255 : value;
 }
 
-static void add_plane_band(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS], int height,
+static void add_plane_band(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS], unsigned ring_count, int height,
                            unsigned front_width, unsigned tail_width,
                            ws2815_pixel_t center, ws2815_pixel_t edge, unsigned intensity)
 {
     const unsigned core = front_width / 4;
-    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+    for (unsigned ring = 0; ring < ring_count; ++ring) {
         for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
             const int offset = RING_HEIGHTS[ring][pixel] - height;
             const unsigned width = offset < 0 && ring != HORIZONTAL_RING ? tail_width : front_width;
@@ -1599,7 +1680,7 @@ static void render_plane_sweep(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     const unsigned idle_intensity = lroundf(255 * TUNING(PLANE_IDLE_GLOW));
     const ws2815_pixel_t idle_color = hue_color(TUNING(PLANE_IDLE_HUE), 0.90f);
     if (idle_intensity > 0) {
-        add_plane_band(frame, lroundf((2.0f * effect.phase - 1.0f) * travel),
+        add_plane_band(frame, GRAPH_RINGS, lroundf((2.0f * effect.phase - 1.0f) * travel),
                        width, width, idle_color, idle_color, idle_intensity);
     }
 
@@ -1610,10 +1691,493 @@ static void render_plane_sweep(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
         if (shot.active) {
             const int height = lroundf((2.0f * shot.progress * shot.progress - 1.0f) * travel);
             const unsigned tail_width = width + lroundf(2.0f * width * shot.progress);
-            add_plane_band(frame, height, width, tail_width, white, edge, 255);
+            add_plane_band(frame, GRAPH_RINGS, height, width, tail_width, white, edge, 255);
         }
     }
     keep_plane_equator_junctions(frame);
+}
+
+static void start_counter_wave(float strength)
+{
+    const unsigned node = NODE_YELLOW + random_value() % (NODE_COUNT - NODE_YELLOW);
+    const graph_pixel_t center = GRAPH_CENTERS[SURFACE_OUTER][node];
+    effect.counter_waves[effect.next_counter_wave] = (counter_wave_t){
+        .strength = strength,
+        .origin = graph_ring_angle(HORIZONTAL_RING, center.pixel),
+    };
+    effect.next_counter_wave = (effect.next_counter_wave + 1) % COUNTER_WAVE_PAIRS;
+}
+
+static void tick_counter_waves(void)
+{
+    for (unsigned i = 0; i < COUNTER_WAVE_PAIRS; ++i) {
+        counter_wave_t *wave = &effect.counter_waves[i];
+        if (wave->strength > 0.0f) {
+            const float ticks = wave->progress < 1.0f ? TUNING(COUNTER_APPROACH_TICKS) :
+                                                        TUNING(COUNTER_COLLISION_TICKS);
+            wave->progress += 1.0f / ticks;
+            if (wave->progress >= 2.0f) {
+                wave->strength = 0.0f;
+            }
+        }
+    }
+    if (every(TUNING(COUNTER_IDLE_INTERVAL))) {
+        start_counter_wave(TUNING(COUNTER_IDLE_STRENGTH));
+    }
+}
+
+static void render_counter_waves(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    const unsigned width = lroundf(TUNING(COUNTER_WAVE_WIDTH) * OUTER_RADIUS);
+    const ws2815_pixel_t north = hue_color(TUNING(COUNTER_NORTH_HUE), 0.91f);
+    const ws2815_pixel_t south = hue_color(TUNING(COUNTER_SOUTH_HUE), 0.91f);
+    const ws2815_pixel_t collision = hue_color(TUNING(COUNTER_COLLISION_HUE), 0.80f);
+    const ws2815_pixel_t white = {255, 255, 255};
+
+    for (unsigned i = 0; i < COUNTER_WAVE_PAIRS; ++i) {
+        const counter_wave_t *wave = &effect.counter_waves[i];
+        if (wave->strength == 0.0f) {
+            continue;
+        }
+        if (wave->progress < 1.0f) {
+            const int height = lroundf((1.0f - wave->progress) * OUTER_RADIUS);
+            const unsigned intensity = lroundf(255.0f * wave->strength);
+            add_plane_band(frame, HORIZONTAL_RING, height, width, width, north, north, intensity);
+            add_plane_band(frame, HORIZONTAL_RING, -height, width, width, south, south, intensity);
+            continue;
+        }
+
+        const float age = wave->progress - 1.0f;
+        const float flash = wave->strength * clamp(1.0f - 6.0f * age);
+        if (flash > 0.0f) {
+            add_plane_band(frame, HORIZONTAL_RING, 0, width, width, white, collision, lroundf(255.0f * flash));
+        }
+        const float spread = age * 32768.0f;
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            const uint16_t angle = graph_ring_angle(HORIZONTAL_RING, pixel);
+            const uint16_t arc = angle - wave->origin;
+            const unsigned distance = arc <= 32768 ? arc : 65536 - arc;
+            const float level = (1.0f - age) * wave->strength * glow(distance - spread, 5000.0f);
+            light(frame, (graph_pixel_t){HORIZONTAL_RING, pixel}, collision.red * level,
+                  collision.green * level, collision.blue * level);
+        }
+    }
+    keep_plane_equator_junctions(frame);
+}
+
+static uint8_t next_pencil_route(uint8_t incoming)
+{
+    const unsigned node = route_end(SURFACE_OUTER, incoming);
+    const unsigned ring = route_arc(SURFACE_OUTER, incoming)->ring;
+    uint8_t routes[ARC_COUNT];
+    const unsigned count = outgoing_routes(SURFACE_OUTER, node, routes);
+    const bool turn = random_value() % 65536 < TUNING(PENCIL_TURN_CHANCE) * 65536.0f;
+    unsigned matching = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t candidate = routes[i];
+        if (candidate != (incoming ^ REVERSE) &&
+            (route_arc(SURFACE_OUTER, candidate)->ring != ring) == turn) {
+            routes[matching++] = candidate;
+        }
+    }
+    return matching ? routes[random_value() % matching] : incoming ^ REVERSE;
+}
+
+static void tick_sound_pencil(uint8_t sound, const uint8_t bands[AUDIO_BANDS])
+{
+    const unsigned fade = TUNING(PENCIL_FADE_STEP);
+    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            uint8_t *level = &effect.ink[ring][pixel].level;
+            *level = *level > fade ? *level - fade : 0;
+        }
+    }
+
+    const float gate = TUNING(PENCIL_SOUND_THRESHOLD);
+    const float waveform = clamp((sound / 255.0f - gate) / (1.0f - gate));
+    const float level = fmaxf(waveform, effect.accent);
+    if (level <= 0.08f) {
+        return;
+    }
+    const unsigned total = bands[0] + bands[1] + bands[2];
+    const float spectral_balance = total ? (0.5f * bands[1] + bands[2]) / total : 0.5f;
+    const float warm = TUNING(PENCIL_WARM_HUE);
+    const float hue = warm + (TUNING(PENCIL_COOL_HUE) - warm) * spectral_balance;
+    const ws2815_pixel_t color = hue_color(hue, 0.90f);
+    const unsigned steps = 1 + lroundf(TUNING(PENCIL_SOUND_STEPS) * level);
+    const ink_pixel_t ink = {.color = color, .level = (uint8_t)lroundf(80.0f + 175.0f * level)};
+    for (unsigned i = 0; i < steps; ++i) {
+        const uint8_t route = effect.pencil_route;
+        const unsigned outer = arc_length(route_arc(SURFACE_OUTER, route)) - 1;
+        const unsigned inner = arc_length(route_arc(SURFACE_INNER, route)) - 1;
+        const unsigned span = outer > inner ? outer : inner;
+        const unsigned step = effect.pencil_step++;
+        const graph_pixel_t outside = route_pixel(SURFACE_OUTER, route, (step * outer + span / 2) / span);
+        const graph_pixel_t inside = route_pixel(SURFACE_INNER, route, (step * inner + span / 2) / span);
+        effect.ink[outside.ring][outside.pixel] = ink;
+        effect.ink[inside.ring][inside.pixel] = ink;
+        if (step == span) {
+            effect.pencil_route = next_pencil_route(route);
+            effect.pencil_step = 0;
+        }
+    }
+}
+
+static void render_sound_pencil(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    const float glow = TUNING(PENCIL_INK_GLOW) / 255.0f;
+    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            const ink_pixel_t *ink = &effect.ink[ring][pixel];
+            if (ink->level > 0) {
+                const float level = ink->level * glow;
+                light(frame, (graph_pixel_t){ring, pixel}, ink->color.red * level,
+                      ink->color.green * level, ink->color.blue * level);
+            }
+        }
+    }
+}
+
+static const float OVERFLOW_LIP_LEVEL = 0.65f;
+
+static unsigned overflow_distance(uint16_t angle)
+{
+    const uint16_t arc = angle - effect.overflow.origin;
+    return arc <= 32768 ? arc : 65536 - arc;
+}
+
+static void tick_equator_overflow(uint8_t sound)
+{
+    overflow_t *water = &effect.overflow;
+    effect.phase += 0.045f;
+    if (effect.phase >= 6.2831853f) {
+        effect.phase -= 6.2831853f;
+    }
+
+    const float target = clamp(TUNING(OVERFLOW_SOUND_GAIN) * sound / 255.0f);
+    const float response = target > water->level ? TUNING(OVERFLOW_RISE) : TUNING(OVERFLOW_FALL);
+    water->level = clamp(water->level + (target - water->level) * response + effect.pending_impact);
+    effect.pending_impact = 0.0f;
+
+    if (water->level < OVERFLOW_LIP_LEVEL - 0.10f) {
+        water->spill_armed = true;
+    }
+    if (water->age < 1.0f) {
+        water->age += 1.0f / TUNING(OVERFLOW_SPILL_TICKS);
+    } else if (water->spill_armed && water->level >= OVERFLOW_LIP_LEVEL) {
+        const unsigned node = NODE_YELLOW + random_value() % (NODE_COUNT - NODE_YELLOW);
+        const graph_pixel_t center = GRAPH_CENTERS[SURFACE_OUTER][node];
+        water->origin = graph_ring_angle(HORIZONTAL_RING, center.pixel);
+        water->age = 0.0f;
+        water->spill_armed = false;
+    }
+}
+
+static void render_equator_overflow(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    const overflow_t *water = &effect.overflow;
+    const ws2815_pixel_t pool = hue_color(TUNING(OVERFLOW_POOL_HUE), 0.90f);
+    const float base = -OUTER_RADIUS * (1.0f - TUNING(OVERFLOW_IDLE_DEPTH));
+    const float height = water->level <= OVERFLOW_LIP_LEVEL ?
+        base * (1.0f - water->level / OVERFLOW_LIP_LEVEL) :
+        OUTER_RADIUS * TUNING(OVERFLOW_PEAK_HEIGHT) *
+            (water->level - OVERFLOW_LIP_LEVEL) / (1.0f - OVERFLOW_LIP_LEVEL);
+    const float wave_sine = 32.0f * sinf(effect.phase);
+    const float wave_cosine = 32.0f * cosf(effect.phase);
+    const float intensity = TUNING(OVERFLOW_IDLE_GLOW) + 0.38f * water->level;
+    for (unsigned ring = 0; ring < HORIZONTAL_RING; ++ring) {
+        const spatial_point_t *points = spatial_ring_points(ring);
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            const float edge = height + wave_sine * points[pixel].x + wave_cosine * points[pixel].y;
+            const float depth = edge - RING_HEIGHTS[ring][pixel];
+            const float fill = clamp(depth / 55.0f);
+            const float crest = glow(depth - 24.0f, 60.0f);
+            const float level = intensity * (0.32f * fill + 0.68f * crest);
+            light(frame, (graph_pixel_t){ring, pixel}, pool.red * level, pool.green * level, pool.blue * level);
+        }
+    }
+
+    const float submerged = clamp(1.0f + (water->level - OVERFLOW_LIP_LEVEL) / 0.06f);
+    const float draining = clamp(3.0f * (1.0f - water->age));
+    const float equator_fill = intensity * 0.60f * fmaxf(submerged, draining);
+    if (equator_fill > 0.0f) {
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            light(frame, (graph_pixel_t){HORIZONTAL_RING, pixel}, pool.red * equator_fill,
+                  pool.green * equator_fill, pool.blue * equator_fill);
+        }
+    }
+
+    if (water->age < 1.0f) {
+        const ws2815_pixel_t spill = hue_color(TUNING(OVERFLOW_SPILL_HUE), 0.76f);
+        const float spread = water->age * (32768.0f / 0.48f);
+        if (spread < 38000.0f) {
+            for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+                const unsigned distance = overflow_distance(graph_ring_angle(HORIZONTAL_RING, pixel));
+                const float level = glow(distance - spread, 5000.0f) * (1.0f - 0.7f * water->age);
+                light(frame, (graph_pixel_t){HORIZONTAL_RING, pixel}, spill.red * level,
+                      spill.green * level, spill.blue * level);
+            }
+        }
+        for (unsigned i = 0; i < ARC_COUNT; ++i) {
+            const graph_arc_t *arc = &GRAPH_ARCS[SURFACE_INNER][i];
+            if (arc->start != NODE_BOTTOM && arc->end != NODE_BOTTOM) {
+                continue;
+            }
+            const bool reverse = arc->start == NODE_BOTTOM;
+            const unsigned node = reverse ? arc->end : arc->start;
+            const graph_pixel_t center = GRAPH_CENTERS[SURFACE_OUTER][node];
+            const float arrival = overflow_distance(graph_ring_angle(HORIZONTAL_RING, center.pixel)) *
+                                  (0.48f / 32768.0f);
+            const float progress = (water->age - arrival) / 0.46f;
+            if (progress < 0.0f || progress > 1.15f) {
+                continue;
+            }
+            const unsigned length = arc_length(arc);
+            const float head = progress * progress * (length - 1);
+            for (unsigned pixel = 0; pixel < length; ++pixel) {
+                const float level = glow(pixel - head, TUNING(OVERFLOW_DROP_WIDTH)) * clamp(1.5f - progress);
+                light(frame, route_pixel(SURFACE_INNER, i | (reverse ? REVERSE : 0), pixel),
+                      spill.red * level, spill.green * level, spill.blue * level);
+            }
+        }
+    }
+    keep_plane_equator_junctions(frame);
+}
+
+static void start_shadow(float strength)
+{
+    const float azimuth = (random_value() % 65536) * (6.2831853f / 65536.0f);
+    const float elevation = asinf((random_value() % 65536) * (2.0f / 65535.0f) - 1.0f);
+    effect.shadows[effect.next_shadow] = (shadow_pulse_t){
+        .axis = spotlight_direction(azimuth, elevation),
+        .strength = strength,
+    };
+    effect.next_shadow = (effect.next_shadow + 1) % SHADOW_PULSES;
+}
+
+static void tick_flash_shadow(void)
+{
+    effect.phase += TUNING(SHADOW_BACKGROUND_SPEED);
+    if (effect.phase >= 6.2831853f) {
+        effect.phase -= 6.2831853f;
+    }
+    const float lifetime = 1.0f + TUNING(SHADOW_DELAY);
+    const float step = 1.0f / TUNING(SHADOW_TRAVEL_TICKS);
+    for (unsigned i = 0; i < SHADOW_PULSES; ++i) {
+        shadow_pulse_t *pulse = &effect.shadows[i];
+        if (pulse->strength > 0.0f) {
+            pulse->age += step;
+            if (pulse->age >= lifetime) {
+                pulse->strength = 0.0f;
+            }
+        }
+    }
+}
+
+typedef struct {
+    float center, inner_scale, outer_scale, strength;
+} shadow_band_t;
+
+static shadow_band_t shadow_band(float progress, float width, float strength)
+{
+    const float angle = clamp(progress) * 3.1415927f;
+    const float center = cosf(angle);
+    const float inner = cosf(fmaxf(0.0f, angle - width));
+    const float outer = cosf(fminf(3.1415927f, angle + width));
+    return (shadow_band_t){
+        .center = center,
+        .inner_scale = 1.0f / fmaxf(0.0001f, inner - center),
+        .outer_scale = 1.0f / fmaxf(0.0001f, center - outer),
+        .strength = strength,
+    };
+}
+
+static float shadow_band_glow(shadow_band_t band, float projection)
+{
+    const float offset = projection - band.center;
+    const float edge = offset >= 0.0f ? offset * band.inner_scale : -offset * band.outer_scale;
+    const float level = clamp(1.0f - edge);
+    return band.strength * level * level;
+}
+
+static void render_flash_shadow(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    const spatial_point_t background = spotlight_direction(effect.phase, 0.34f);
+    const ws2815_pixel_t color = hue_color(TUNING(SHADOW_BACKGROUND_HUE), 0.80f);
+    const float glow = TUNING(SHADOW_BACKGROUND_GLOW);
+    const float delay = TUNING(SHADOW_DELAY);
+    const float width = TUNING(SHADOW_WIDTH);
+    const float depth = TUNING(SHADOW_DEPTH);
+    const float flash_gain = TUNING(SHADOW_FLASH_GAIN);
+    shadow_band_t flashes[SHADOW_PULSES] = {0};
+    shadow_band_t shadows[SHADOW_PULSES] = {0};
+    for (unsigned i = 0; i < SHADOW_PULSES; ++i) {
+        const shadow_pulse_t *pulse = &effect.shadows[i];
+        if (pulse->strength <= 0.0f) {
+            continue;
+        }
+        if (pulse->age < 1.0f) {
+            const float fading = 1.0f - pulse->age;
+            flashes[i] = shadow_band(pulse->age, 0.65f * width, flash_gain * pulse->strength * fading * fading);
+        }
+        if (pulse->age >= delay) {
+            const float travel = pulse->age - delay;
+            shadows[i] = shadow_band(travel, width, depth * pulse->strength * clamp((1.0f - travel) * 4.0f));
+        }
+    }
+
+    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+        const spatial_point_t *points = spatial_ring_points(ring);
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            const spatial_point_t point = points[pixel];
+            float shade = 0.0f;
+            float flash = 0.0f;
+            for (unsigned i = 0; i < SHADOW_PULSES; ++i) {
+                if (flashes[i].strength > 0.0f || shadows[i].strength > 0.0f) {
+                    const float projection = spotlight_dot(effect.shadows[i].axis, point);
+                    shade = fmaxf(shade, shadow_band_glow(shadows[i], projection));
+                    flash = fmaxf(flash, shadow_band_glow(flashes[i], projection));
+                }
+            }
+            const float sweep = 0.5f + 0.5f * spotlight_dot(background, point);
+            const float light_level = glow * (0.28f + 0.72f * sweep * sweep) * (1.0f - clamp(shade));
+            light(frame, (graph_pixel_t){ring, pixel}, color.red * light_level + 240.0f * flash,
+                  color.green * light_level + 220.0f * flash, color.blue * light_level + 190.0f * flash);
+        }
+    }
+}
+
+static void choose_spiral_route(unsigned spiral)
+{
+    uint8_t *routes = effect.spiral_routes[spiral];
+    const uint8_t previous = routes[1] & ~REVERSE;
+    const uint8_t other = effect.spiral_routes[1 - spiral][1] & ~REVERSE;
+    uint8_t candidates[ARC_COUNT];
+    unsigned count = 0;
+    for (unsigned i = 0; i < ARC_COUNT; ++i) {
+        const graph_arc_t *arc = &GRAPH_ARCS[SURFACE_OUTER][i];
+        if (arc->ring == HORIZONTAL_RING && i != previous && i != other) {
+            candidates[count++] = i;
+        }
+    }
+
+    const uint8_t horizontal = candidates[random_value() % count];
+    const graph_arc_t *arc = &GRAPH_ARCS[SURFACE_OUTER][horizontal];
+    const bool reverse = random_value() & 1U;
+    const unsigned entry = reverse ? arc->end : arc->start;
+    const unsigned exit = reverse ? arc->start : arc->end;
+    routes[0] = route_between(NODE_BOTTOM, entry);
+    routes[1] = horizontal | (reverse ? REVERSE : 0);
+    routes[2] = route_between(exit, NODE_TOP);
+}
+
+static void tick_double_spiral(void)
+{
+    const float drive = fmaxf(effect.sound, effect.accent);
+    const float previous = effect.phase;
+    effect.phase += TUNING(SPIRAL_IDLE_STEP) + TUNING(SPIRAL_SOUND_STEP) * drive;
+    if (previous < 0.5f && effect.phase >= 0.5f) {
+        choose_spiral_route(1);
+    }
+    if (effect.phase >= 1.0f) {
+        effect.phase -= 1.0f;
+        choose_spiral_route(0);
+    }
+}
+
+static void render_double_spiral(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    const float drive = fmaxf(effect.sound, effect.accent);
+    const float head_width = TUNING(SPIRAL_HEAD_WIDTH);
+    const float idle_trail = TUNING(SPIRAL_IDLE_TRAIL);
+    const float extra_trail = TUNING(SPIRAL_SOUND_TRAIL);
+    const float trail = idle_trail + extra_trail * drive;
+    const float intensity = TUNING(SPIRAL_IDLE_GLOW) + TUNING(SPIRAL_SOUND_GLOW) * drive;
+    const float hues[SPIRAL_COUNT] = {TUNING(SPIRAL_FIRST_HUE), TUNING(SPIRAL_SECOND_HUE)};
+    uint8_t mask[GRAPH_RINGS][GRAPH_PIXELS];
+
+    for (unsigned spiral = 0; spiral < SPIRAL_COUNT; ++spiral) {
+        const uint8_t *routes = effect.spiral_routes[spiral];
+        const unsigned total = route_span(routes[0]) + route_span(routes[1]) + route_span(routes[2]);
+        const float phase = effect.phase + 0.5f * spiral;
+        const float span_with_tail = total + idle_trail + extra_trail + head_width;
+        float position = (phase >= 1.0f ? phase - 1.0f : phase) * span_with_tail - head_width;
+        memset(mask, 0, sizeof(mask));
+        for (unsigned leg = 0; leg < SPIRAL_LEGS; ++leg) {
+            const unsigned surface = (spiral + leg) % SURFACE_COUNT;
+            const uint8_t route = routes[leg];
+            const unsigned span = route_span(route);
+            const graph_arc_t *arc = route_arc(surface, route);
+            const unsigned length = arc_length(arc);
+            const unsigned start = route & REVERSE ? arc->end : arc->start;
+            const unsigned end = route_end(surface, route);
+            mark_route_light(mask, GRAPH_CENTERS[surface][start], route_light_profile(position, head_width, trail));
+            mark_route_light(mask, GRAPH_CENTERS[surface][end], route_light_profile(position - span, head_width, trail));
+            for (unsigned step = 0; step < length; ++step) {
+                const float offset = (step + 1) * (float)span / (length + 1);
+                mark_route_light(mask, route_pixel(surface, route, step),
+                                 route_light_profile(position - offset, head_width, trail));
+            }
+            position -= span;
+        }
+        const ws2815_pixel_t color = hue_color(hues[spiral], 0.90f);
+        for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+            for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+                if (mask[ring][pixel] > 0) {
+                    const float level = mask[ring][pixel] * (intensity / 255.0f);
+                    light(frame, (graph_pixel_t){ring, pixel}, color.red * level,
+                          color.green * level, color.blue * level);
+                }
+            }
+        }
+    }
+}
+
+static void reset_tuning_fork(void)
+{
+    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+        const unsigned mode = ring + 2;
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            const float angle = graph_ring_angle(ring, pixel) * (6.2831853f / 65536.0f);
+            effect.fork_shape[ring][pixel] = (int8_t)lroundf(127.0f * cosf(mode * angle));
+        }
+    }
+}
+
+static void tick_tuning_fork(const uint8_t bands[AUDIO_BANDS])
+{
+    const float gate = TUNING(FORK_BAND_GATE);
+    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+        spectral_ring_t *state = &effect.spectral_rings[ring];
+        const float input = clamp((bands[ring] / 255.0f - gate) * TUNING(FORK_BAND_GAIN));
+        const float drive = fmaxf(input, TUNING(FORK_ACCENT_GAIN) * effect.accent);
+        const float response = drive > state->level ? TUNING(FORK_ATTACK) : TUNING(FORK_RELEASE);
+        state->level += (drive - state->level) * response;
+        state->phase += TUNING(FORK_IDLE_STEP) * (1.0f + 0.25f * ring) +
+                        TUNING(FORK_SOUND_STEP) * state->level;
+        if (state->phase >= 6.2831853f) {
+            state->phase -= 6.2831853f;
+        }
+    }
+}
+
+static void render_tuning_fork(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
+{
+    const float hues[GRAPH_RINGS] = {TUNING(FORK_BASS_HUE), TUNING(FORK_MID_HUE), TUNING(FORK_TREBLE_HUE)};
+    for (unsigned ring = 0; ring < GRAPH_RINGS; ++ring) {
+        const spectral_ring_t *state = &effect.spectral_rings[ring];
+        const ws2815_pixel_t color = hue_color(hues[ring], 0.93f);
+        const float energy = TUNING(FORK_IDLE_GLOW) + TUNING(FORK_SOUND_GLOW) * state->level;
+        const float vibration = cosf(state->phase);
+        for (unsigned pixel = 0; pixel < GRAPH_PIXELS; ++pixel) {
+            const float shape = effect.fork_shape[ring][pixel] * (1.0f / 127.0f);
+            const float amplitude = fabsf(shape);
+            const float crest = 0.50f + 0.50f * (shape >= 0.0f ? vibration : -vibration);
+            const float level = energy * amplitude * amplitude * (0.12f + 0.88f * crest * crest);
+            light(frame, (graph_pixel_t){ring, pixel}, color.red * level,
+                  color.green * level, color.blue * level);
+        }
+    }
 }
 
 void graph_effect_reset(graph_effect_kind_t kind, uint32_t seed)
@@ -1623,6 +2187,20 @@ void graph_effect_reset(graph_effect_kind_t kind, uint32_t seed)
     effect.random = seed ? seed : 1;
     if (kind == GRAPH_ECHO) {
         start_echo(TUNING(ECHO_START_STRENGTH));
+    } else if (kind == GRAPH_LIGHTNING) {
+        start_lightning(TUNING(LIGHTNING_IDLE_STRENGTH));
+    } else if (kind == GRAPH_COUNTER_WAVES) {
+        start_counter_wave(TUNING(COUNTER_IDLE_STRENGTH));
+    } else if (kind == GRAPH_SOUND_PENCIL) {
+        effect.pencil_route = random_value() % ARC_COUNT | ((random_value() & 1U) ? REVERSE : 0);
+    } else if (kind == GRAPH_EQUATOR_OVERFLOW) {
+        effect.overflow.age = 1.0f;
+        effect.overflow.spill_armed = true;
+    } else if (kind == GRAPH_DOUBLE_SPIRAL) {
+        choose_spiral_route(0);
+        choose_spiral_route(1);
+    } else if (kind == GRAPH_TUNING_FORK) {
+        reset_tuning_fork();
     } else if (kind == GRAPH_WEAVE) {
         reset_weave();
     } else if (kind == GRAPH_SPOTLIGHT) {
@@ -1644,6 +2222,24 @@ void graph_effect_accent(uint8_t strength)
     switch (effect.kind) {
     case GRAPH_ECHO:
         start_echo(effect.accent);
+        break;
+    case GRAPH_LIGHTNING:
+        start_lightning(effect.accent);
+        break;
+    case GRAPH_COUNTER_WAVES:
+        start_counter_wave(effect.accent);
+        break;
+    case GRAPH_SOUND_PENCIL:
+        break;
+    case GRAPH_EQUATOR_OVERFLOW:
+        effect.pending_impact = fmaxf(effect.pending_impact,
+            TUNING(OVERFLOW_IMPULSE) * clamp(strength / 64.0f));
+        break;
+    case GRAPH_FLASH_SHADOW:
+        start_shadow(effect.accent);
+        break;
+    case GRAPH_DOUBLE_SPIRAL:
+    case GRAPH_TUNING_FORK:
         break;
     case GRAPH_FACES_EFFECT:
         effect.inside = fmaxf(effect.inside, TUNING(FACES_CLAP_INSIDE));
@@ -1782,6 +2378,27 @@ void graph_effect_tick(uint8_t sound, const uint8_t bands[AUDIO_BANDS], uint8_t 
     case GRAPH_PLANE_SWEEP:
         tick_plane_sweep(idle_speed, sound_speed, frame_ticks);
         break;
+    case GRAPH_LIGHTNING:
+        tick_lightning();
+        break;
+    case GRAPH_COUNTER_WAVES:
+        tick_counter_waves();
+        break;
+    case GRAPH_SOUND_PENCIL:
+        tick_sound_pencil(sound, bands);
+        break;
+    case GRAPH_EQUATOR_OVERFLOW:
+        tick_equator_overflow(sound);
+        break;
+    case GRAPH_FLASH_SHADOW:
+        tick_flash_shadow();
+        break;
+    case GRAPH_DOUBLE_SPIRAL:
+        tick_double_spiral();
+        break;
+    case GRAPH_TUNING_FORK:
+        tick_tuning_fork(bands);
+        break;
     }
 }
 
@@ -1807,5 +2424,12 @@ void graph_effect_render(ws2815_pixel_t frame[GRAPH_RINGS][GRAPH_PIXELS])
     case GRAPH_EQUATOR: render_equator(frame); break;
     case GRAPH_SPECTRAL_RINGS: render_spectral_rings(frame); break;
     case GRAPH_PLANE_SWEEP: render_plane_sweep(frame); break;
+    case GRAPH_LIGHTNING: render_lightning(frame); break;
+    case GRAPH_COUNTER_WAVES: render_counter_waves(frame); break;
+    case GRAPH_SOUND_PENCIL: render_sound_pencil(frame); break;
+    case GRAPH_EQUATOR_OVERFLOW: render_equator_overflow(frame); break;
+    case GRAPH_FLASH_SHADOW: render_flash_shadow(frame); break;
+    case GRAPH_DOUBLE_SPIRAL: render_double_spiral(frame); break;
+    case GRAPH_TUNING_FORK: render_tuning_fork(frame); break;
     }
 }

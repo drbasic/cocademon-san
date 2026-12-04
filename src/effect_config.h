@@ -6,7 +6,7 @@
 
 #include "esp_err.h"
 
-#define EFFECT_CONFIG_COMMANDS "arofegdustznjiyqSH"
+#define EFFECT_CONFIG_COMMANDS "arofegdustznjiyqSHLBPWDRV"
 
 typedef struct {
     uint8_t idle_brightness;

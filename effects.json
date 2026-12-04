@@ -180,6 +180,76 @@
       "red": 100,
       "green": 100,
       "blue": 100
+    },
+    "L": {
+      "idle_brightness": 100,
+      "sound_brightness": 100,
+      "idle_speed": 100,
+      "sound_speed": 100,
+      "accent": 100,
+      "red": 100,
+      "green": 100,
+      "blue": 100
+    },
+    "B": {
+      "idle_brightness": 100,
+      "sound_brightness": 100,
+      "idle_speed": 100,
+      "sound_speed": 100,
+      "accent": 100,
+      "red": 100,
+      "green": 100,
+      "blue": 100
+    },
+    "P": {
+      "idle_brightness": 100,
+      "sound_brightness": 100,
+      "idle_speed": 100,
+      "sound_speed": 100,
+      "accent": 100,
+      "red": 100,
+      "green": 100,
+      "blue": 100
+    },
+    "W": {
+      "idle_brightness": 100,
+      "sound_brightness": 100,
+      "idle_speed": 100,
+      "sound_speed": 100,
+      "accent": 100,
+      "red": 100,
+      "green": 100,
+      "blue": 100
+    },
+    "D": {
+      "idle_brightness": 100,
+      "sound_brightness": 100,
+      "idle_speed": 100,
+      "sound_speed": 100,
+      "accent": 100,
+      "red": 100,
+      "green": 100,
+      "blue": 100
+    },
+    "R": {
+      "idle_brightness": 100,
+      "sound_brightness": 100,
+      "idle_speed": 100,
+      "sound_speed": 100,
+      "accent": 100,
+      "red": 100,
+      "green": 100,
+      "blue": 100
+    },
+    "V": {
+      "idle_brightness": 35,
+      "sound_brightness": 65,
+      "idle_speed": 100,
+      "sound_speed": 100,
+      "accent": 100,
+      "red": 100,
+      "green": 100,
+      "blue": 100
     }
   },
   "tuning": {
@@ -448,6 +518,81 @@
       "idle_glow": 0.12,
       "idle_hue": 34,
       "transient_threshold": 16
+    },
+    "L": {
+      "travel_speed": 7,
+      "wave_width": 15,
+      "outer_delay": 5,
+      "distance_loss": 0.008,
+      "idle_interval": 64,
+      "idle_strength": 0.09
+    },
+    "B": {
+      "approach_ticks": 22,
+      "collision_ticks": 16,
+      "wave_width": 0.1,
+      "north_hue": 192,
+      "south_hue": 34,
+      "collision_hue": 284,
+      "idle_interval": 70,
+      "idle_strength": 0.14
+    },
+    "P": {
+      "sound_threshold": 0.1,
+      "sound_steps": 5,
+      "fade_step": 4,
+      "warm_hue": 28,
+      "cool_hue": 220,
+      "turn_chance": 0.4,
+      "ink_glow": 1
+    },
+    "W": {
+      "idle_depth": 0.2,
+      "idle_glow": 0.075,
+      "sound_gain": 2.2,
+      "rise": 0.16,
+      "fall": 0.045,
+      "impulse": 0.52,
+      "pool_hue": 194,
+      "spill_hue": 171,
+      "spill_ticks": 44,
+      "drop_width": 3.8,
+      "peak_height": 0.75
+    },
+    "D": {
+      "background_speed": 0.016,
+      "background_hue": 224,
+      "background_glow": 0.13,
+      "travel_ticks": 30,
+      "delay": 0.2,
+      "width": 0.47,
+      "shadow_depth": 1,
+      "flash_gain": 1
+    },
+    "R": {
+      "idle_step": 0.009,
+      "sound_step": 0.045,
+      "head_width": 2.8,
+      "idle_trail": 8,
+      "sound_trail": 20,
+      "idle_glow": 0.28,
+      "sound_glow": 0.72,
+      "first_hue": 32,
+      "second_hue": 192
+    },
+    "V": {
+      "band_gate": 0.06,
+      "band_gain": 2.8,
+      "accent_gain": 0.5,
+      "attack": 0.45,
+      "release": 0.08,
+      "idle_step": 0.14,
+      "sound_step": 0.65,
+      "idle_glow": 0.16,
+      "sound_glow": 0.85,
+      "bass_hue": 28,
+      "mid_hue": 176,
+      "treble_hue": 264
     }
   }
 }

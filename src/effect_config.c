@@ -67,6 +67,10 @@ void effect_config_load(void)
         result = nvs_get_blob(handle, KEY, data, &size);
         nvs_close(handle);
         memcpy(stored, active, sizeof(stored));
+        // Old profiles may end with the retired effect. Keep the preceding settings.
+        if (result == ESP_OK && size == EFFECT_CONFIG_BYTES && data[size - EFFECT_CONFIG_RECORD_BYTES] == 'K') {
+            size -= EFFECT_CONFIG_RECORD_BYTES;
+        }
         if (result == ESP_OK && decode(data, size, stored)) {
             memcpy(active, stored, sizeof(active));
             return;
