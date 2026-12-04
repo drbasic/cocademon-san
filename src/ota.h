@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 enum { OTA_PROGRESS_IDLE = -1, OTA_PROGRESS_FULL = 1000 };
